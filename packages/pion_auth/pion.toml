@@ -1,6 +1,6 @@
 [package]
 name = "pion_auth"
-version = "0.2.0"
+version = "0.2.1"
 
 [dependencies]
 pion_auth_core = { path = "../pion_auth_core" }

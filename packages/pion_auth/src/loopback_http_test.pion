@@ -1,3 +1,4 @@
+import "dial"
 import "pion_auth_core"
 
 test "http_request_loopback_post_and_chunked_get" (w : World) {
@@ -103,7 +104,9 @@ test "loopback_server_receives_callback_and_ignores_favicon" (w : World) {
   require(cb_result == Ok("code_loopback_ok"), "wait_callback must return authorization code")
 }
 
-test "loopback_server_rejects_state_mismatch_and_times_out" (w : World) {
+test "loopback_server_resilience_stray_requests_provider_error_and_timeout" (w : World) {
+  // 1. Stray / mismatched state / missing state / missing code requests return 400
+  //    without aborting login; subsequent valid callback still succeeds.
   let (srv1, port1) = match listen_loopback(w, 0) {
     Ok(v) => v
     Err(e) => panic("listen_loopback #1 failed: " + e)
@@ -112,7 +115,7 @@ test "loopback_server_rejects_state_mismatch_and_times_out" (w : World) {
   let out1 : Channel[Result[String, String]] = Channel::new(1)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      let (st, _) = match http_request(
+      let (st_bad_state, _) = match http_request(
         w,
         "GET",
         base1 + "/auth/callback?code=evil&state=wrong_state",
@@ -123,18 +126,131 @@ test "loopback_server_rejects_state_mismatch_and_times_out" (w : World) {
         Ok(r) => r
         Err(e) => panic("mismatch request failed: " + e)
       }
-      require(st == 400, "state mismatch must return 400")
+      require(st_bad_state == 400, "state mismatch must return 400")
+
+      let (st_no_state, _) = match http_request(
+        w,
+        "GET",
+        base1 + "/auth/callback?code=orphan",
+        [],
+        "",
+        timeout_ms=5000L,
+      ) {
+        Ok(r) => r
+        Err(e) => panic("missing-state request failed: " + e)
+      }
+      require(st_no_state == 400, "missing state must return 400")
+
+      let (st_no_code, _) = match http_request(
+        w,
+        "GET",
+        base1 + "/auth/callback?state=expected_state",
+        [],
+        "",
+        timeout_ms=5000L,
+      ) {
+        Ok(r) => r
+        Err(e) => panic("missing-code request failed: " + e)
+      }
+      require(st_no_code == 400, "missing code must return 400")
+
+      let (st_ok, html) = match http_request(
+        w,
+        "GET",
+        base1 + "/auth/callback?code=valid_after_stray&state=expected_state",
+        [],
+        "",
+        timeout_ms=5000L,
+      ) {
+        Ok(r) => r
+        Err(e) => panic("valid callback after stray failed: " + e)
+      }
+      require(st_ok == 200, "valid callback after stray must return 200")
+      require(html.contains("Authentication complete"), "valid callback HTML mismatch")
     })
     out1.send(wait_callback(w, srv1, "expected_state", 5000L))
   })
-  let bad_res = out1.recv().unwrap_or(Ok("unexpected"))
-  require(bad_res is Err(_), "wait_callback must fail on state mismatch")
+  let res1 = out1.recv().unwrap_or(Err("no result"))
+  require(
+    res1 == Ok("valid_after_stray"),
+    "wait_callback must survive stray requests and return valid code",
+  )
 
-  // Timeout check with no client
+  // 2. Explicit OAuth provider error= still aborts login immediately.
+  let (srv_err, port_err) = match listen_loopback(w, 0) {
+    Ok(v) => v
+    Err(e) => panic("listen_loopback provider-error failed: " + e)
+  }
+  let base_err = "http://127.0.0.1:" + port_err.to_string()
+  let out_err : Channel[Result[String, String]] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (st_err, _) = match http_request(
+        w,
+        "GET",
+        base_err + "/auth/callback?error=access_denied&error_description=user+denied&state=st_e",
+        [],
+        "",
+        timeout_ms=5000L,
+      ) {
+        Ok(r) => r
+        Err(e) => panic("provider error request failed: " + e)
+      }
+      require(st_err == 400, "provider error must return 400")
+    })
+    out_err.send(wait_callback(w, srv_err, "st_e", 5000L))
+  })
+  let err_res = out_err.recv().unwrap_or(Ok("unexpected"))
+  require(
+    err_res == Err("OAuth error: access_denied (user denied)"),
+    "wait_callback must abort on explicit OAuth provider error",
+  )
+
+  // 3. Overall timeout check with no client.
   let (srv2, _) = match listen_loopback(w, 0) {
     Ok(v) => v
     Err(e) => panic("listen_loopback #2 failed: " + e)
   }
   let timed = wait_callback(w, srv2, "any_state", 50L)
   require(timed is Err(_), "wait_callback must time out when no callback arrives")
+}
+
+test "loopback_server_survives_silent_slow_connection" (w : World) {
+  let (srv, port) = match listen_loopback(w, 0) {
+    Ok(v) => v
+    Err(e) => panic("listen_loopback slow test failed: " + e)
+  }
+  let base = "http://127.0.0.1:" + port.to_string()
+  let out : Channel[Result[String, String]] = Channel::new(1)
+  let t0 = clock_now_ms(w)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // Connect and send nothing; server must cap per-connection read at 3s and move on.
+      let slow_fd = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) {
+        Ok(fd) => fd
+        Err(e) => panic("slow tcp_connect failed: " + e.to_string())
+      }
+      let (st_ok, _) = match http_request(
+        w,
+        "GET",
+        base + "/auth/callback?code=code_after_slow&state=st_slow",
+        [],
+        "",
+        timeout_ms=7000L,
+      ) {
+        Ok(r) => r
+        Err(e) => panic("callback after slow connection failed: " + e)
+      }
+      require(st_ok == 200, "callback after slow connection must return 200")
+      tcp_close(w, slow_fd)
+    })
+    out.send(wait_callback(w, srv, "st_slow", 8000L))
+  })
+  let elapsed = clock_now_ms(w) - t0
+  let cb_res = out.recv().unwrap_or(Err("no result"))
+  require(
+    cb_res == Ok("code_after_slow"),
+    "wait_callback must recover from a silent slow connection",
+  )
+  require(elapsed < 7000L, "slow connection must not exhaust total timeout window")
 }

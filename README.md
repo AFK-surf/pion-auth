@@ -1,6 +1,6 @@
 # pion-auth
 
-Pure-Pion OAuth 2.0, RFC 7636 PKCE, and RFC 8628 Device Authorization Grant library (`v0.2.0`, MIT).
+Pure-Pion OAuth 2.0, RFC 7636 PKCE, and RFC 8628 Device Authorization Grant library (`v0.2.1`, MIT).
 
 `pion-auth` is split into two packages:
 
@@ -14,7 +14,7 @@ Pure-Pion OAuth 2.0, RFC 7636 PKCE, and RFC 8628 Device Authorization Grant libr
 - `mini_json.pion` — minimal RFC 8259 JSON parser
 - `sha256_b64.pion` — minimal FIPS 180-4 SHA-256 and RFC 4648 Base64URL codec
 - `types.pion` — `DeviceGrant`, `DevicePoll`, `TokenSet`, `RenewError`, `form_encode`, `resolve_url`, `safe_oauth_error_code`, `token_is_due`
-- `pkce.pion` — `PkceChallenge`, `pkce_s256`, `pkce_from_random_bytes`, `parse_oauth_callback`, `jwt_payload_bytes`, `jwt_payload_get_str`, `extract_chatgpt_account_id`
+- `pkce.pion` — `PkceChallenge`, `pkce_s256`, `pkce_from_random_bytes`, `parse_oauth_callback`, `jwt_payload_bytes`, `jwt_payload_get_str`, `jwt_payload_get_i64`, `jwt_exp_ms`, `extract_chatgpt_account_id`
 - `opencode.pion` — OpenCode Console / Go device authorization grant, token refresh, and account lookup
 - `kimi.pion` — Kimi Code device authorization grant, token refresh, and ASCII device headers
 - `copilot.pion` — GitHub Copilot device authorization grant and Copilot API session token exchange
@@ -32,14 +32,14 @@ For hosts providing their own HTTP transport (zero external dependencies):
 
 ```toml
 [dependencies]
-pion_auth_core = { git = "https://github.com/AFK-surf/pion-auth.git", tag = "v0.2.0", subdir = "packages/pion_auth_core" }
+pion_auth_core = { git = "https://github.com/AFK-surf/pion-auth.git", tag = "v0.2.1", subdir = "packages/pion_auth_core" }
 ```
 
 For full HTTP/TLS + loopback callback + CSPRNG PKCE:
 
 ```toml
 [dependencies]
-pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", tag = "v0.2.0", subdir = "packages/pion_auth" }
+pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", tag = "v0.2.1", subdir = "packages/pion_auth" }
 ```
 
 ## Development & Verification

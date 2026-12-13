@@ -286,5 +286,59 @@ test "codex_authorize_exchange_refresh_and_cli_import" {
     None => panic("parse_codex_cli_auth jwt fallback returned None")
   }
   require(cli_jwt_auth.account_id == Some("acct_codex_42"), "cli jwt account_id fallback")
+  require(cli_jwt_auth.expires_in_ms == 0L, "legacy parse_codex_cli_auth keeps expires_in_ms = 0")
   require(parse_codex_cli_auth("{bad json") is None, "invalid json returns None")
+
+  // parse_codex_cli_auth_at computes exact remaining ms from access_token / id_token exp claim
+  let exp_jwt = make_test_jwt(
+    "{\"exp\":4102444800,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_exp_1\"}}",
+  )
+  let now_before = 4102441200000L
+  let cli_at = match parse_codex_cli_auth_at(
+    "{\"tokens\":{\"access_token\":\"" + exp_jwt + "\",\"refresh_token\":\"tok_r3\"}}",
+    now_before,
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth_at returned None")
+  }
+  require(cli_at.expires_in_ms == 3600000L, "access_token exp should yield exact remaining ms")
+  require(cli_at.account_id == Some("acct_exp_1"), "parse_codex_cli_auth_at account_id")
+
+  // Falls back to id_token exp when access_token has no exp
+  let cli_at_id = match parse_codex_cli_auth_at(
+    "{\"tokens\":{\"access_token\":\"opaque_tok\",\"id_token\":\"" + exp_jwt + "\",\"refresh_token\":\"tok_r4\"}}",
+    now_before,
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth_at id_token fallback returned None")
+  }
+  require(cli_at_id.expires_in_ms == 3600000L, "id_token exp fallback should yield exact remaining ms")
+
+  // Already expired or missing exp returns 0L
+  let cli_expired = match parse_codex_cli_auth_at(
+    "{\"tokens\":{\"access_token\":\"" + exp_jwt + "\",\"refresh_token\":\"tok_r5\"}}",
+    4102444800000L,
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth_at expired returned None")
+  }
+  require(cli_expired.expires_in_ms == 0L, "expired token must yield expires_in_ms = 0")
+
+  let cli_past = match parse_codex_cli_auth_at(
+    "{\"tokens\":{\"access_token\":\"" + exp_jwt + "\",\"refresh_token\":\"tok_r6\"}}",
+    4102444805000L,
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth_at past returned None")
+  }
+  require(cli_past.expires_in_ms == 0L, "past token must yield expires_in_ms = 0")
+
+  let cli_no_exp = match parse_codex_cli_auth_at(
+    "{\"tokens\":{\"access_token\":\"" + jwt + "\",\"refresh_token\":\"tok_r7\"}}",
+    now_before,
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth_at no exp returned None")
+  }
+  require(cli_no_exp.expires_in_ms == 0L, "missing exp must yield expires_in_ms = 0")
 }

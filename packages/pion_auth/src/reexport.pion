@@ -19,6 +19,8 @@ pub use pion_auth_core::pkce_s256
 pub use pion_auth_core::pkce_from_random_bytes
 pub use pion_auth_core::parse_oauth_callback
 pub use pion_auth_core::jwt_payload_get_str
+pub use pion_auth_core::jwt_payload_get_i64
+pub use pion_auth_core::jwt_exp_ms
 pub use pion_auth_core::extract_chatgpt_account_id
 
 pub use pion_auth_core::OpenCodeConfig
@@ -45,6 +47,7 @@ pub use pion_auth_core::codex_authorize_url
 pub use pion_auth_core::exchange_codex_code
 pub use pion_auth_core::refresh_codex_token
 pub use pion_auth_core::parse_codex_cli_auth
+pub use pion_auth_core::parse_codex_cli_auth_at
 
 /// Generates a fresh 256-bit PKCE verifier, S256 challenge, and 256-bit state nonce using the OS CSPRNG.
 pub fn generate_pkce(w : World) -> Result[pion_auth_core::PkceChallenge, String] {
