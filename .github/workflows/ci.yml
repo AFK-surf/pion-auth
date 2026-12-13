@@ -1,0 +1,204 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check-linux:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Pion toolchain
+        id: pin
+        run: |
+          echo "rev=$(sed -n 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; p; q' TOOLCHAIN | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          { echo 'sha256<<PION_SHA256_EOF'; cat TOOLCHAIN.sha256; echo 'PION_SHA256_EOF'; } >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Pion toolchain
+        id: tc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-linux-x86_64-${{ steps.pin.outputs.rev }}
+
+      - name: Fetch prebuilt Pion toolchain
+        id: pion
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: AFK-surf/pion/.github/actions/setup-pion@1794497e527d46f0caf541b466a480659815c533
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.pin.outputs.rev }}
+          toolchain-sha256: ${{ steps.pin.outputs.sha256 }}
+          toolchain-dir: ~/.cache/pion-toolchain
+          add-to-path: "true"
+
+      - name: Export cached toolchain PATH
+        run: |
+          echo "PION_TOOLCHAIN_DIR=$HOME/.cache/pion-toolchain" >> "$GITHUB_ENV"
+          echo "$HOME/.cache/pion-toolchain/bin" >> "$GITHUB_PATH"
+
+      - name: Save Pion toolchain (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-linux-x86_64-${{ steps.pin.outputs.rev }}
+
+      - name: Restore Pion git checkouts
+        id: git-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock') }}
+          restore-keys: |
+            pion-git-v1-${{ steps.pin.outputs.rev }}-
+
+      - name: Restore Pion CAS
+        id: cas-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-linux-x86_64-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock', 'packages/**/*.pion') }}
+          restore-keys: |
+            pion-cas-linux-x86_64-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock') }}-
+            pion-cas-linux-x86_64-v1-${{ steps.pin.outputs.rev }}-
+
+      - name: Run full checks
+        run: bash scripts/check.sh
+
+      - name: Save Pion git checkouts (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.git-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock') }}
+
+      - name: Save Pion CAS (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-linux-x86_64-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock', 'packages/**/*.pion') }}
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::check-linux took ${elapsed}s (budget 60s)"
+          fi
+
+  check-macos:
+    name: macOS ARM64
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Pion toolchain
+        id: pin
+        run: |
+          echo "rev=$(sed -n 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; p; q' TOOLCHAIN | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          { echo 'sha256<<PION_SHA256_EOF'; cat TOOLCHAIN.sha256; echo 'PION_SHA256_EOF'; } >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Pion toolchain
+        id: tc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-darwin-arm64-${{ steps.pin.outputs.rev }}
+
+      - name: Fetch prebuilt Pion toolchain
+        id: pion
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: AFK-surf/pion/.github/actions/setup-pion@1794497e527d46f0caf541b466a480659815c533
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.pin.outputs.rev }}
+          toolchain-sha256: ${{ steps.pin.outputs.sha256 }}
+          toolchain-dir: ~/.cache/pion-toolchain
+          add-to-path: "true"
+
+      - name: Export cached toolchain PATH
+        run: |
+          echo "PION_TOOLCHAIN_DIR=$HOME/.cache/pion-toolchain" >> "$GITHUB_ENV"
+          echo "$HOME/.cache/pion-toolchain/bin" >> "$GITHUB_PATH"
+
+      - name: Save Pion toolchain (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-darwin-arm64-${{ steps.pin.outputs.rev }}
+
+      - name: Restore Pion git checkouts
+        id: git-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock') }}
+          restore-keys: |
+            pion-git-v1-${{ steps.pin.outputs.rev }}-
+
+      - name: Restore Pion CAS
+        id: cas-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-darwin-arm64-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock', 'packages/**/*.pion') }}
+          restore-keys: |
+            pion-cas-darwin-arm64-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock') }}-
+            pion-cas-darwin-arm64-v1-${{ steps.pin.outputs.rev }}-
+
+      - name: Run full checks
+        run: bash scripts/check.sh
+
+      - name: Save Pion git checkouts (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.git-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock') }}
+
+      - name: Save Pion CAS (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-darwin-arm64-v1-${{ steps.pin.outputs.rev }}-${{ hashFiles('pion.lock', 'packages/**/*.pion') }}
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::check-macos took ${elapsed}s (budget 60s)"
+          fi

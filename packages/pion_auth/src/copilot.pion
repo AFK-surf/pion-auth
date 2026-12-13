@@ -1,0 +1,161 @@
+import "json"
+
+/// GitHub Copilot — RFC 8628 Device Authorization Grant and Copilot API token exchange.
+
+pub struct CopilotConfig {
+  pub device_code_url : String
+  pub access_token_url : String
+  pub verify_url : String
+  pub copilot_token_url : String
+  pub client_id : String
+}
+
+pub fn CopilotConfig::default() -> CopilotConfig {
+  CopilotConfig::{
+    device_code_url: "https://github.com/login/device/code",
+    access_token_url: "https://github.com/login/oauth/access_token",
+    verify_url: "https://github.com/login/device",
+    copilot_token_url: "https://api.github.com/copilot_internal/v2/token",
+    client_id: "Iv1.b507a08c87ecfe98",
+  }
+}
+
+pub struct CopilotSession {
+  pub token : String
+  pub expires_at_ms : Int64
+  pub api_base_url : String
+}
+
+fn copilot_post_form(
+  target_url : String,
+  form : Array[(String, String)],
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[json::Json, String] {
+  let headers = [
+    ("accept", "application/json"),
+    ("content-type", "application/x-www-form-urlencoded"),
+  ]
+  let (status, text) = http("POST", target_url, headers, form_encode(form))?
+  let body = parse_json_or_null(text)
+  if status < 200 || status >= 300 {
+    let desc = match json_opt_non_empty(body, "error_description") {
+      Some(s) => s
+      None => match json_opt_non_empty(body, "error") {
+        Some(e) => e
+        None => "GitHub answered HTTP " + status.to_string()
+      }
+    }
+    return Err(desc)
+  }
+  Ok(body)
+}
+
+/// Starts a GitHub Copilot device authorization grant (`scope = "read:user"`).
+pub fn start_copilot_device(
+  cfg : CopilotConfig,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DeviceGrant, String] {
+  let body = copilot_post_form(
+    cfg.device_code_url,
+    [("client_id", cfg.client_id), ("scope", "read:user")],
+    http,
+  )?
+  let device_code = json_opt_non_empty(body, "device_code").unwrap_or("")
+  let user_code = json_opt_non_empty(body, "user_code").unwrap_or("")
+  if device_code == "" || user_code == "" {
+    return Err("GitHub did not return a device code")
+  }
+  let verif = match json_opt_non_empty(body, "verification_uri") {
+    Some(s) => s
+    None => cfg.verify_url
+  }
+  Ok(DeviceGrant::{
+    device_code: device_code,
+    user_code: user_code,
+    verification_url: verif,
+    expires_in_ms: json_seconds_or(body, "expires_in", 900L) * 1000L,
+    interval_ms: json_seconds_or(body, "interval", 5L) * 1000L,
+  })
+}
+
+/// Polls GitHub's device access token endpoint for an approved OAuth token.
+pub fn poll_copilot_device(
+  cfg : CopilotConfig,
+  device_code : String,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DevicePoll, String] {
+  let body = copilot_post_form(
+    cfg.access_token_url,
+    [
+      ("client_id", cfg.client_id),
+      ("device_code", device_code),
+      ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+    ],
+    http,
+  )?
+  match json_opt_non_empty(body, "access_token") {
+    Some(access) => return Ok(DevicePoll::Token(TokenSet::{
+      access_token: access,
+      refresh_token: "",
+      expires_in_ms: 365L * 86400000L,
+      org_id: None,
+      account_id: None,
+    }))
+    None => ()
+  }
+  let err = json_opt_non_empty(body, "error").unwrap_or("unknown_error")
+  if err == "authorization_pending" {
+    return Ok(DevicePoll::Pending(false))
+  }
+  if err == "slow_down" {
+    return Ok(DevicePoll::Pending(true))
+  }
+  Ok(DevicePoll::Error(err))
+}
+
+/// Exchanges a GitHub OAuth token for a short-lived Copilot API session token.
+pub fn exchange_copilot_token(
+  cfg : CopilotConfig,
+  github_token : String,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[CopilotSession, RenewError] {
+  let headers = [
+    ("Authorization", "token " + github_token),
+    ("Accept", "application/json"),
+    ("Editor-Version", "vscode/1.95.0"),
+    ("User-Agent", "GitHubCopilotChat/0.26.7"),
+  ]
+  let (status, text) = match http("GET", cfg.copilot_token_url, headers, "") {
+    Ok(r) => r
+    Err(e) => return Err(RenewError::Transient(e))
+  }
+  let body = parse_json_or_null(text)
+  if status >= 200 && status < 300 {
+    let tok = match json_opt_non_empty(body, "token") {
+      Some(s) => s
+      None => return Err(RenewError::Transient("missing copilot token in response"))
+    }
+    let exp_sec = json_seconds_or(body, "expires_at", 0L)
+    let api_base = match body.get("endpoints") {
+      Some(ep) => json_opt_non_empty(ep, "api").unwrap_or("https://api.githubcopilot.com")
+      None => "https://api.githubcopilot.com"
+    }
+    return Ok(CopilotSession::{
+      token: tok,
+      expires_at_ms: exp_sec * 1000L,
+      api_base_url: api_base,
+    })
+  }
+  let raw_err = match json_opt_non_empty(body, "error") {
+    Some(e) => e
+    None => match json_opt_non_empty(body, "message") {
+      Some(m) => m
+      None => "HTTP " + status.to_string()
+    }
+  }
+  let safe = safe_oauth_error_code(status, raw_err)
+  if is_refused_status(status) {
+    return Err(RenewError::Refused(status, safe))
+  }
+  Err(RenewError::Transient(safe))
+}

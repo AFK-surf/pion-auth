@@ -1,0 +1,185 @@
+import "json"
+
+/// Shared OAuth / Device-Code protocol data structures and pure utilities.
+
+pub struct DeviceGrant {
+  pub device_code : String
+  pub user_code : String
+  pub verification_url : String
+  pub expires_in_ms : Int64
+  pub interval_ms : Int64
+}
+
+pub enum DevicePoll {
+  Pending(Bool)
+  Token(TokenSet)
+  Error(String)
+}
+
+pub struct TokenSet {
+  pub access_token : String
+  pub refresh_token : String
+  pub expires_in_ms : Int64
+  pub org_id : Option[String]
+  pub account_id : Option[String]
+}
+
+pub enum RenewError {
+  Refused(Int, String)
+  Transient(String)
+}
+
+fn hex_upper(n : Int) -> Byte {
+  let c = if n < 10 { 48 + n } else { 55 + n }
+  c.to_byte()
+}
+
+fn is_unreserved_byte(b : Int) -> Bool {
+  (b >= 65 && b <= 90) ||
+  (b >= 97 && b <= 122) ||
+  (b >= 48 && b <= 57) ||
+  b == 45 ||
+  b == 46 ||
+  b == 95 ||
+  b == 126
+}
+
+fn encode_form_component(s : String) -> String {
+  let raw = s.to_bytes()
+  let sb = StringBuilder::with_capacity(raw.length())
+  let mut i = 0
+  while i < raw.length() {
+    let b = raw[i].to_int()
+    if is_unreserved_byte(b) {
+      sb.write_byte(raw[i])
+    } else {
+      sb.write_byte((37).to_byte())
+      sb.write_byte(hex_upper((b >> 4) & 15))
+      sb.write_byte(hex_upper(b & 15))
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Encodes key-value pairs as `application/x-www-form-urlencoded` (RFC 3986 percent-encoding).
+pub fn form_encode(params : Array[(String, String)]) -> String {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < params.length() {
+    if i > 0 {
+      sb.write_byte((38).to_byte())
+    }
+    let (k, v) = params[i]
+    sb.write_string(encode_form_component(k))
+    sb.write_byte((61).to_byte())
+    sb.write_string(encode_form_component(v))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn url_origin(raw : String) -> String {
+  let scheme_end = raw.index_of("://")
+  if scheme_end < 0 {
+    return raw
+  }
+  let after = scheme_end + 3
+  let rest = raw.slice(after, raw.length())
+  let slash = rest.index_of("/")
+  if slash < 0 {
+    raw
+  } else {
+    raw.slice(0, after + slash)
+  }
+}
+
+/// Resolves a relative `/path` against the origin of `base`, returning absolute URLs unchanged.
+pub fn resolve_url(base : String, target : String) -> String {
+  if target.starts_with("http://") || target.starts_with("https://") {
+    return target
+  }
+  let origin = url_origin(base)
+  if target.starts_with("/") {
+    origin + target
+  } else {
+    origin + "/" + target
+  }
+}
+
+/// Formats an OAuth error using only the HTTP status and whitelisted RFC 6749/8628 error codes.
+/// Never leaks arbitrary provider response bodies.
+pub fn safe_oauth_error_code(status : Int, raw : String) -> String {
+  let code = raw.trim()
+  let allowed = code == "invalid_grant" ||
+  code == "invalid_client" ||
+  code == "invalid_request" ||
+  code == "unauthorized_client" ||
+  code == "access_denied" ||
+  code == "expired_token" ||
+  code == "temporarily_unavailable" ||
+  code == "server_error" ||
+  code == "slow_down" ||
+  code == "authorization_pending" ||
+  code == "unsupported_grant_type" ||
+  code == "invalid_scope"
+  if status > 0 {
+    if allowed {
+      "HTTP " + status.to_string() + " (" + code + ")"
+    } else {
+      "HTTP " + status.to_string()
+    }
+  } else if allowed {
+    code
+  } else {
+    "network_error"
+  }
+}
+
+/// Returns true when less than `max(life_ms / 2, min_margin_ms)` remains before `expires_at_ms`.
+pub fn token_is_due(
+  expires_at_ms : Int64,
+  life_ms : Int64,
+  now_ms : Int64,
+  min_margin_ms : Int64 = 300000L,
+) -> Bool {
+  let half = life_ms / 2L
+  let margin = if half > min_margin_ms { half } else { min_margin_ms }
+  expires_at_ms - now_ms < margin
+}
+
+fn strip_trailing_slash(s : String) -> String {
+  if s.ends_with("/") {
+    s.slice(0, s.length() - 1)
+  } else {
+    s
+  }
+}
+
+fn parse_json_or_null(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(_) => json::Json::null()
+  }
+}
+
+fn json_opt_non_empty(v : json::Json, key : String) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) if s != "" => Some(s)
+    _ => None
+  }
+}
+
+fn json_seconds_or(v : json::Json, key : String, fallback : Int64) -> Int64 {
+  match v.get_i64(key) {
+    Some(n) if n >= 0L => n
+    _ => match v.get_f64(key) {
+      Some(f) if f >= 0.0 => f.to_int64()
+      _ => fallback
+    }
+  }
+}
+
+fn is_refused_status(status : Int) -> Bool {
+  status == 400 || status == 401 || status == 403
+}

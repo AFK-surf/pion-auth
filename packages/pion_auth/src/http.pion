@@ -1,0 +1,351 @@
+import "dial"
+import "http1"
+import "net"
+import "tls"
+import "url"
+
+/// Built-in HTTP/1.1 + HTTPS client over `std/dial`, `std/tls`, `std/net`, and `http1`.
+
+let MAX_HEAD_BYTES : Int = 131072
+let MAX_BODY_BYTES : Int = 16777216
+
+struct PlainConn {
+  fd : Int
+  poller : net::Poller
+}
+
+enum HttpConn {
+  Plain(PlainConn)
+  Secure(tls::TlsConn)
+}
+
+fn clamp_timeout_ms(rem : Int64) -> Int {
+  if rem <= 0L {
+    1
+  } else if rem > 2147483647L {
+    2147483647
+  } else {
+    rem.to_int()
+  }
+}
+
+fn remaining_ms(w : World, deadline : Int64) -> Result[Int, String] {
+  let rem = deadline - clock_now_ms(w)
+  if rem <= 0L {
+    return Err("HTTP request timed out")
+  }
+  Ok(clamp_timeout_ms(rem))
+}
+
+fn ascii_eq_ignore_case(a : String, b : String) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    let mut ca = a.code_unit_at(i)
+    let mut cb = b.code_unit_at(i)
+    if ca >= 65 && ca <= 90 {
+      ca = ca + 32
+    }
+    if cb >= 65 && cb <= 90 {
+      cb = cb + 32
+    }
+    if ca != cb {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn has_header(headers : Array[(String, String)], name : String) -> Bool {
+  for kv in headers {
+    if ascii_eq_ignore_case(kv.0, name) {
+      return true
+    }
+  }
+  false
+}
+
+fn open_plain(w : World, fd : Int) -> Result[HttpConn, String] {
+  let p = match net::poller_new(w) {
+    Ok(v) => v
+    Err(e) => {
+      tcp_close(w, fd)
+      return Err(e)
+    }
+  }
+  if !tcp_set_nonblock(w, fd, true) || !net::poller_add(w, p, fd, net::EV_READ) {
+    net::poller_close(w, p)
+    tcp_close(w, fd)
+    return Err("failed to configure non-blocking socket")
+  }
+  Ok(HttpConn::Plain(PlainConn::{ fd: fd, poller: p }))
+}
+
+fn close_conn(w : World, conn : HttpConn) -> Unit {
+  match conn {
+    Plain(p) => {
+      net::poller_close(w, p.poller)
+      tcp_close(w, p.fd)
+    }
+    Secure(t) => tls::tls_close(w, t)
+  }
+}
+
+fn conn_write_all(w : World, conn : HttpConn, data : Bytes, deadline : Int64) -> Result[Unit, String] {
+  if data.length() == 0 {
+    return Ok(())
+  }
+  match conn {
+    Secure(t) => {
+      let _ = remaining_ms(w, deadline)?
+      match tls::tls_write_bytes(w, t, data) {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+    }
+    Plain(p) => {
+      let mut offset = 0
+      while offset < data.length() {
+        let wait_ms = remaining_ms(w, deadline)?
+        match net::tcp_write_bytes_nb_result(w, p.fd, data, offset) {
+          Bytes(n) => offset = offset + n
+          WouldBlock => {
+            let _ = net::poller_mod(w, p.poller, p.fd, net::EV_WRITE)
+            let n = net::poller_wait(w, p.poller, wait_ms)
+            let _ = net::poller_mod(w, p.poller, p.fd, net::EV_READ)
+            if n <= 0 {
+              return Err("HTTP write timed out")
+            }
+          }
+          _ => return Err("socket write failed")
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+fn conn_read_some(w : World, conn : HttpConn, deadline : Int64) -> Result[Bytes, String] {
+  let wait_ms = remaining_ms(w, deadline)?
+  match conn {
+    Secure(t) => {
+      match tls::tls_read_bytes_result(w, t, 65536, wait_ms) {
+        Data(b) => Ok(b)
+        Eof => Ok(Bytes::new(0))
+        Woken => Ok(Bytes::new(0))
+        Timeout => Err("HTTP read timed out")
+        Error(e) => Err(e)
+      }
+    }
+    Plain(p) => {
+      let out = StringBuilder::new()
+      while true {
+        match net::tcp_read_nb_result(w, p.fd, out, 65536) {
+          Bytes(_) => return Ok(out.take_bytes())
+          Eof => return Ok(Bytes::new(0))
+          Error => return Err("socket read failed")
+          WouldBlock => {
+            let rem = remaining_ms(w, deadline)?
+            if net::poller_wait(w, p.poller, rem) <= 0 {
+              return Err("HTTP read timed out")
+            }
+          }
+        }
+      }
+      Ok(Bytes::new(0))
+    }
+  }
+}
+
+fn read_response_head(
+  w : World,
+  conn : HttpConn,
+  deadline : Int64,
+) -> Result[(http1::Response, Bytes), String] {
+  let buf = StringBuilder::new()
+  while buf.length() <= MAX_HEAD_BYTES {
+    let chunk = conn_read_some(w, conn, deadline)?
+    if chunk.length() == 0 {
+      return Err("unexpected EOF before HTTP response headers")
+    }
+    buf.write_bytes(chunk)
+    let raw = buf.to_bytes()
+    match http1::parse_response(raw) {
+      Ok(http1::ParseStatus::Complete(resp, n)) => {
+        return Ok((resp, raw.slice(n, raw.length())))
+      }
+      Ok(http1::ParseStatus::Partial) => ()
+      Err(e) => return Err(http1::http_error_string(e))
+    }
+  }
+  Err("HTTP response headers exceed limit")
+}
+
+fn read_response_body(
+  w : World,
+  conn : HttpConn,
+  method : String,
+  resp : http1::Response,
+  initial : Bytes,
+  deadline : Int64,
+) -> Result[String, String] {
+  if method == "HEAD" || http1::is_bodyless_status(resp.status) {
+    return Ok("")
+  }
+  let out = StringBuilder::new()
+  let chunks = http1::ChunkedDecoder::new()
+  let mut left = resp.content_length().unwrap_or(-1L)
+  let mut cur = initial
+  while true {
+    if resp.is_chunked() {
+      if cur.length() > 0 {
+        chunks.feed(cur)
+      }
+      while true {
+        match chunks.next() {
+          Ok(http1::ChunkStep::Data(part)) => {
+            if out.length() + part.length() > MAX_BODY_BYTES {
+              return Err("HTTP response body exceeds limit")
+            }
+            out.write_bytes(part)
+          }
+          Ok(http1::ChunkStep::NeedMore) => break
+          Ok(http1::ChunkStep::Done(_)) => return Ok(out.to_string())
+          Err(e) => return Err(http1::http_error_string(e))
+        }
+      }
+    } else {
+      if cur.length() > 0 {
+        if out.length() + cur.length() > MAX_BODY_BYTES {
+          return Err("HTTP response body exceeds limit")
+        }
+        if left >= 0L {
+          let take = if cur.length().to_int64() > left {
+            left.to_int()
+          } else {
+            cur.length()
+          }
+          out.write_bytes(cur.slice(0, take))
+          left = left - take.to_int64()
+        } else {
+          out.write_bytes(cur)
+        }
+      }
+      if left == 0L {
+        return Ok(out.to_string())
+      }
+    }
+    let next = conn_read_some(w, conn, deadline)?
+    if next.length() == 0 {
+      if resp.is_chunked() || left > 0L {
+        return Err("truncated HTTP response body")
+      }
+      return Ok(out.to_string())
+    }
+    cur = next
+  }
+  Ok(out.to_string())
+}
+
+/// Sends an HTTP/1.1 request over plain TCP (`http://`) or native TLS (`https://`).
+/// Matches the `HttpFn` signature when partially applied with `w`.
+pub fn http_request(
+  w : World,
+  method : String,
+  target_url : String,
+  headers : Array[(String, String)],
+  body : String,
+  timeout_ms : Int64 = 30000L,
+) -> Result[(Int, String), String] {
+  let effective_timeout = if timeout_ms <= 0L { 30000L } else { timeout_ms }
+  let deadline = clock_now_ms(w) + effective_timeout
+  let u = match url::Url::parse(target_url) {
+    Ok(v) => v
+    Err(e) => return Err("invalid URL: " + e.to_string())
+  }
+  let scheme = u.scheme()
+  if scheme != "http" && scheme != "https" {
+    return Err("unsupported URL scheme: " + scheme)
+  }
+  let host = u.hostname()
+  let port = u.port_or_known_default().unwrap_or(0)
+  if host == "" || port <= 0 {
+    return Err("invalid URL host or port")
+  }
+  let dial_host = host.trim("[]")
+  let connect_ms = remaining_ms(w, deadline)?
+  let fd = match dial::tcp_connect_timeout(w, dial_host, port, connect_ms) {
+    Ok(f) => f
+    Err(e) => return Err(e.to_string())
+  }
+  let conn = if scheme == "https" {
+    let tls_ms = remaining_ms(w, deadline)?
+    let cfg = tls::TlsConfig::{
+      ..tls::tls_config_default(),
+      verify_cert: true,
+      connect_timeout_ms: tls_ms,
+      write_timeout_ms: tls_ms,
+      alpn: ["http/1.1"],
+    }
+    match tls::tls_wrap_fd_with(w, fd, dial_host, port, cfg) {
+      Ok(t) => HttpConn::Secure(t)
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err(e)
+      }
+    }
+  } else {
+    open_plain(w, fd)?
+  }
+  let req_path = u.path() + match u.query() {
+    Some(q) => "?" + q
+    None => ""
+  }
+  let body_bytes = body.to_bytes()
+  let wire_headers : Array[http1::Header] = []
+  if !has_header(headers, "host") {
+    wire_headers.push(http1::Header::new("Host", u.host_and_port()))
+  }
+  if !has_header(headers, "connection") {
+    wire_headers.push(http1::Header::new("Connection", "close"))
+  }
+  if !has_header(headers, "content-length") && (body_bytes.length() > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
+    wire_headers.push(http1::Header::new("Content-Length", body_bytes.length().to_string()))
+  }
+  for kv in headers {
+    wire_headers.push(http1::Header::new(kv.0, kv.1))
+  }
+  let req_head = match http1::encode_request(method, req_path, http1::Version::Http11, wire_headers) {
+    Ok(b) => b
+    Err(e) => {
+      close_conn(w, conn)
+      return Err(http1::http_error_string(e))
+    }
+  }
+  if conn_write_all(w, conn, req_head, deadline) is Err(e) {
+    close_conn(w, conn)
+    return Err(e)
+  }
+  if body_bytes.length() > 0 {
+    if conn_write_all(w, conn, body_bytes, deadline) is Err(e) {
+      close_conn(w, conn)
+      return Err(e)
+    }
+  }
+  let (resp, rest) = match read_response_head(w, conn, deadline) {
+    Ok(v) => v
+    Err(e) => {
+      close_conn(w, conn)
+      return Err(e)
+    }
+  }
+  let resp_body = read_response_body(w, conn, method, resp, rest, deadline)
+  close_conn(w, conn)
+  match resp_body {
+    Ok(text) => Ok((resp.status, text))
+    Err(e) => Err(e)
+  }
+}

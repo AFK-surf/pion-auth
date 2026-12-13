@@ -1,0 +1,138 @@
+test "http_request_loopback_post_and_chunked_get" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  require(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  require(port > 0, "tcp_local_port failed")
+  let origin = "http://127.0.0.1:" + port.to_string()
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // Request 1: POST /auth/device/token (Content-Length response)
+      let fd1 = tcp_accept(w, listener)
+      if fd1 >= 0 {
+        let mut raw1 = ""
+        while !raw1.contains("\r\n\r\n") {
+          let chunk = tcp_read(w, fd1, 4096)
+          if chunk == "" {
+            break
+          }
+          raw1 = raw1 + chunk
+        }
+        let body1 = "{\"access_token\":\"live_a\",\"refresh_token\":\"live_r\",\"expires_in\":3600}"
+        let resp1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+        body1.length().to_string() +
+        "\r\nConnection: close\r\n\r\n" +
+        body1
+        let _ = tcp_write(w, fd1, resp1)
+        tcp_close(w, fd1)
+      }
+      // Request 2: GET /chunked (Transfer-Encoding: chunked response)
+      let fd2 = tcp_accept(w, listener)
+      if fd2 >= 0 {
+        let _ = tcp_read(w, fd2, 4096)
+        let resp2 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        let _ = tcp_write(w, fd2, resp2)
+        tcp_close(w, fd2)
+      }
+    })
+
+    // Drive a real OpenCode token refresh over real TCP via http_request
+    let cfg = OpenCodeConfig::{
+      origin: origin,
+      client_id: "pion-auth-test",
+      user_agent: "pion-auth-test",
+    }
+    let tok = match refresh_opencode_token(cfg, "ref_0", fn(m, u, hs, b) {
+      http_request(w, m, u, hs, b, timeout_ms=5000L)
+    }) {
+      Ok(t) => t
+      Err(_) => panic("loopback POST refresh_opencode_token failed")
+    }
+    require(tok.access_token == "live_a", "loopback POST access_token")
+    require(tok.refresh_token == "live_r", "loopback POST refresh_token")
+
+    // Drive a real chunked GET over TCP via http_request
+    let (st, text) = match http_request(w, "GET", origin + "/chunked", [], "", timeout_ms=5000L) {
+      Ok(r) => r
+      Err(e) => panic("loopback chunked GET failed: " + e)
+    }
+    require(st == 200, "chunked GET status")
+    require(text == "hello world", "chunked GET body mismatch: " + text)
+  })
+  tcp_close(w, listener)
+}
+
+test "loopback_server_receives_callback_and_ignores_favicon" (w : World) {
+  let (srv, port) = match listen_loopback(w, 0) {
+    Ok(v) => v
+    Err(e) => panic("listen_loopback failed: " + e)
+  }
+  require(port > 0, "ephemeral loopback port must be > 0")
+  let base = "http://127.0.0.1:" + port.to_string()
+  let out : Channel[Result[String, String]] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // Browser probes /favicon.ico first -> must get 404 and not abort callback wait
+      let (st_fav, _) = match http_request(w, "GET", base + "/favicon.ico", [], "", timeout_ms=5000L) {
+        Ok(r) => r
+        Err(e) => panic("favicon request failed: " + e)
+      }
+      require(st_fav == 404, "favicon should return 404")
+
+      // Real OAuth redirect arrives on /auth/callback
+      let (st_cb, html) = match http_request(
+        w,
+        "GET",
+        base + "/auth/callback?code=code_loopback_ok&state=st_expected_1",
+        [],
+        "",
+        timeout_ms=5000L,
+      ) {
+        Ok(r) => r
+        Err(e) => panic("callback request failed: " + e)
+      }
+      require(st_cb == 200, "callback should return 200")
+      require(html.contains("Authentication complete"), "callback HTML should confirm completion")
+    })
+    out.send(wait_callback(w, srv, "st_expected_1", 5000L))
+  })
+  let cb_result = out.recv().unwrap_or(Err("no result"))
+  require(cb_result == Ok("code_loopback_ok"), "wait_callback must return authorization code")
+}
+
+test "loopback_server_rejects_state_mismatch_and_times_out" (w : World) {
+  let (srv1, port1) = match listen_loopback(w, 0) {
+    Ok(v) => v
+    Err(e) => panic("listen_loopback #1 failed: " + e)
+  }
+  let base1 = "http://127.0.0.1:" + port1.to_string()
+  let out1 : Channel[Result[String, String]] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let (st, _) = match http_request(
+        w,
+        "GET",
+        base1 + "/auth/callback?code=evil&state=wrong_state",
+        [],
+        "",
+        timeout_ms=5000L,
+      ) {
+        Ok(r) => r
+        Err(e) => panic("mismatch request failed: " + e)
+      }
+      require(st == 400, "state mismatch must return 400")
+    })
+    out1.send(wait_callback(w, srv1, "expected_state", 5000L))
+  })
+  let bad_res = out1.recv().unwrap_or(Ok("unexpected"))
+  require(bad_res is Err(_), "wait_callback must fail on state mismatch")
+
+  // Timeout check with no client
+  let (srv2, _) = match listen_loopback(w, 0) {
+    Ok(v) => v
+    Err(e) => panic("listen_loopback #2 failed: " + e)
+  }
+  let timed = wait_callback(w, srv2, "any_state", 50L)
+  require(timed is Err(_), "wait_callback must time out when no callback arrives")
+}

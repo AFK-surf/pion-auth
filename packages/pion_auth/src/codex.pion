@@ -1,0 +1,182 @@
+import "json"
+
+/// OpenAI Codex / ChatGPT — RFC 7636 PKCE OAuth flow, refresh, and CLI auth.json import.
+
+pub struct CodexConfig {
+  pub authorize_url : String
+  pub token_url : String
+  pub client_id : String
+  pub redirect_uri : String
+}
+
+pub fn CodexConfig::default() -> CodexConfig {
+  CodexConfig::{
+    authorize_url: "https://auth.openai.com/oauth/authorize",
+    token_url: "https://auth.openai.com/oauth/token",
+    client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+    redirect_uri: "http://localhost:1455/auth/callback",
+  }
+}
+
+/// Builds the browser authorization URL for the Codex PKCE OAuth flow.
+pub fn codex_authorize_url(cfg : CodexConfig, pkce : PkceChallenge) -> String {
+  let query = form_encode([
+    ("response_type", "code"),
+    ("client_id", cfg.client_id),
+    ("redirect_uri", cfg.redirect_uri),
+    ("scope", "openid profile email offline_access"),
+    ("code_challenge", pkce.challenge),
+    ("code_challenge_method", "S256"),
+    ("state", pkce.state),
+    ("id_token_add_organizations", "true"),
+    ("codex_cli_simplified_flow", "true"),
+  ])
+  if cfg.authorize_url.contains("?") {
+    cfg.authorize_url + "&" + query
+  } else {
+    cfg.authorize_url + "?" + query
+  }
+}
+
+fn extract_chatgpt_account_id_from_jwt(jwt : String) -> Option[String] {
+  let payload = match jwt_payload_json(jwt) {
+    Some(p) => p
+    None => return None
+  }
+  match payload.get("https://api.openai.com/auth") {
+    Some(auth_obj) => json_opt_non_empty(auth_obj, "chatgpt_account_id")
+    None => None
+  }
+}
+
+fn codex_account_id_from_tokens(access_token : String, id_token : Option[String]) -> Option[String] {
+  match extract_chatgpt_account_id_from_jwt(access_token) {
+    Some(id) => Some(id)
+    None => match id_token {
+      Some(idt) => extract_chatgpt_account_id_from_jwt(idt)
+      None => None
+    }
+  }
+}
+
+fn codex_error_of(status : Int, body : json::Json) -> String {
+  match json_opt_non_empty(body, "error") {
+    Some(e) => e
+    None => match body.get("error") {
+      Some(err_obj) => match json_opt_non_empty(err_obj, "code") {
+        Some(c) => c
+        None => json_opt_non_empty(err_obj, "message").unwrap_or("HTTP " + status.to_string())
+      }
+      None => "HTTP " + status.to_string()
+    }
+  }
+}
+
+fn codex_token_of(body : json::Json, fallback_refresh : String) -> Option[TokenSet] {
+  let access = match json_opt_non_empty(body, "access_token") {
+    Some(s) => s
+    None => return None
+  }
+  let refresh = json_opt_non_empty(body, "refresh_token").unwrap_or(fallback_refresh)
+  let expires_sec = json_seconds_or(body, "expires_in", 3600L)
+  let id_token = json_opt_non_empty(body, "id_token")
+  let account_id = codex_account_id_from_tokens(access, id_token)
+  Some(TokenSet::{
+    access_token: access,
+    refresh_token: refresh,
+    expires_in_ms: expires_sec * 1000L,
+    org_id: None,
+    account_id: account_id,
+  })
+}
+
+/// Exchanges a PKCE authorization code for a Codex `TokenSet`, extracting `chatgpt_account_id` from JWT claims.
+pub fn exchange_codex_code(
+  cfg : CodexConfig,
+  code : String,
+  verifier : String,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[TokenSet, String] {
+  let headers = [
+    ("content-type", "application/x-www-form-urlencoded"),
+    ("accept", "application/json"),
+  ]
+  let form = form_encode([
+    ("grant_type", "authorization_code"),
+    ("code", code),
+    ("redirect_uri", cfg.redirect_uri),
+    ("client_id", cfg.client_id),
+    ("code_verifier", verifier),
+  ])
+  let (status, text) = http("POST", cfg.token_url, headers, form)?
+  let body = parse_json_or_null(text)
+  if status >= 200 && status < 300 {
+    match codex_token_of(body, "") {
+      Some(tok) => return Ok(tok)
+      None => return Err("missing access_token in Codex token response")
+    }
+  }
+  Err(safe_oauth_error_code(status, codex_error_of(status, body)))
+}
+
+/// Refreshes a Codex OAuth token pair (`POST {token_url}` with `grant_type=refresh_token`).
+pub fn refresh_codex_token(
+  cfg : CodexConfig,
+  refresh_token : String,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[TokenSet, RenewError] {
+  let headers = [
+    ("content-type", "application/x-www-form-urlencoded"),
+    ("accept", "application/json"),
+  ]
+  let form = form_encode([
+    ("grant_type", "refresh_token"),
+    ("refresh_token", refresh_token),
+    ("client_id", cfg.client_id),
+  ])
+  let (status, text) = match http("POST", cfg.token_url, headers, form) {
+    Ok(r) => r
+    Err(_) => return Err(RenewError::Transient(safe_oauth_error_code(0, "")))
+  }
+  let body = parse_json_or_null(text)
+  if status >= 200 && status < 300 {
+    match codex_token_of(body, refresh_token) {
+      Some(tok) => return Ok(tok)
+      None => ()
+    }
+  }
+  let safe = safe_oauth_error_code(status, codex_error_of(status, body))
+  if is_refused_status(status) {
+    return Err(RenewError::Refused(status, safe))
+  }
+  Err(RenewError::Transient(safe))
+}
+
+/// Parses an existing Codex CLI `auth.json` (`tokens.access_token`, `tokens.refresh_token`, `tokens.account_id`).
+pub fn parse_codex_cli_auth(raw_json : String) -> Option[TokenSet] {
+  let root = match json::parse(raw_json) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let tokens = match root.get("tokens") {
+    Some(t) => t
+    None => return None
+  }
+  let access = match json_opt_non_empty(tokens, "access_token") {
+    Some(s) => s
+    None => return None
+  }
+  let refresh = json_opt_non_empty(tokens, "refresh_token").unwrap_or("")
+  let id_token = json_opt_non_empty(tokens, "id_token")
+  let account_id = match json_opt_non_empty(tokens, "account_id") {
+    Some(id) => Some(id)
+    None => codex_account_id_from_tokens(access, id_token)
+  }
+  Some(TokenSet::{
+    access_token: access,
+    refresh_token: refresh,
+    expires_in_ms: 0L,
+    org_id: None,
+    account_id: account_id,
+  })
+}

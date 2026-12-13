@@ -1,0 +1,295 @@
+import "base64"
+
+fn make_test_jwt(payload_json : String) -> String {
+  let hdr = base64::url_encode_no_pad("{\"alg\":\"none\"}".to_bytes())
+  let pay = base64::url_encode_no_pad(payload_json.to_bytes())
+  hdr + "." + pay + ".sig"
+}
+
+test "opencode_device_poll_refresh_and_account" {
+  let cfg = OpenCodeConfig::{
+    origin: "https://opencode.example/console",
+    client_id: "test-cli",
+    user_agent: "test-cli/1.0",
+  }
+  let grant = match start_opencode_device(cfg, fn(method, u, hdrs, body) {
+    require(method == "POST", "opencode start method")
+    require(u == "https://opencode.example/console/auth/device/code", "opencode start url")
+    require(body.contains("client_id=test-cli"), "opencode client_id in body")
+    require(body.contains("supports_org_scope=true"), "opencode supports_org_scope")
+    require(hdrs.length() == 3, "opencode headers count")
+    Ok((
+      200,
+      "{\"device_code\":\"dc_1\",\"user_code\":\"ABCD-1234\",\"verification_uri_complete\":\"/verify?code=ABCD-1234\",\"expires_in\":300,\"interval\":5}",
+    ))
+  }) {
+    Ok(g) => g
+    Err(e) => panic("start_opencode_device failed: " + e)
+  }
+  require(grant.device_code == "dc_1", "opencode device_code")
+  require(grant.user_code == "ABCD-1234", "opencode user_code")
+  require(
+    grant.verification_url == "https://opencode.example/verify?code=ABCD-1234",
+    "opencode resolved url: " + grant.verification_url,
+  )
+  require(grant.expires_in_ms == 300000L, "opencode expires_in_ms")
+  require(grant.interval_ms == 5000L, "opencode interval_ms")
+
+  let p1 = poll_opencode_device(cfg, "dc_1", fn(_, _, _, _) {
+    Ok((400, "{\"error\":\"authorization_pending\"}"))
+  })
+  require(p1 is Ok(DevicePoll::Pending(false)), "opencode Pending(false)")
+
+  let p2 = poll_opencode_device(cfg, "dc_1", fn(_, _, _, _) {
+    Ok((400, "{\"error\":\"slow_down\"}"))
+  })
+  require(p2 is Ok(DevicePoll::Pending(true)), "opencode Pending(true)")
+
+  let p3 = poll_opencode_device(cfg, "dc_1", fn(_, _, _, _) {
+    Ok((400, "{\"error\":\"access_denied\"}"))
+  })
+  require(p3 is Ok(DevicePoll::Error("access_denied")), "opencode Error")
+
+  let p4 = poll_opencode_device(cfg, "dc_1", fn(_, _, _, _) {
+    Ok((
+      200,
+      "{\"access_token\":\"oc_acc\",\"refresh_token\":\"oc_ref\",\"expires_in\":3600,\"org_id\":\"org_7\"}",
+    ))
+  })
+  match p4 {
+    Ok(DevicePoll::Token(tok)) => {
+      require(tok.access_token == "oc_acc", "opencode access_token")
+      require(tok.refresh_token == "oc_ref", "opencode refresh_token")
+      require(tok.expires_in_ms == 3600000L, "opencode expires_in_ms")
+      require(tok.org_id == Some("org_7"), "opencode org_id")
+    }
+    _ => panic("expected opencode DevicePoll::Token")
+  }
+
+  let r_ok = refresh_opencode_token(cfg, "oc_ref", fn(_, _, _, body) {
+    require(body.contains("grant_type=refresh_token"), "opencode refresh grant_type")
+    Ok((200, "{\"access_token\":\"oc_acc2\",\"refresh_token\":\"oc_ref2\",\"expires_in\":7200}"))
+  })
+  require(r_ok is Ok(_), "opencode refresh ok")
+
+  let r_400 = refresh_opencode_token(cfg, "oc_ref", fn(_, _, _, _) {
+    Ok((400, "{\"error\":\"invalid_grant\"}"))
+  })
+  require(r_400 is Err(RenewError::Refused(400, "invalid_grant")), "opencode Refused(400)")
+
+  let r_503 = refresh_opencode_token(cfg, "oc_ref", fn(_, _, _, _) {
+    Ok((503, "{\"error\":\"temporarily_unavailable\"}"))
+  })
+  require(r_503 is Err(RenewError::Transient(_)), "opencode Transient(503)")
+
+  let (email, ws) = fetch_opencode_account(cfg, "oc_acc2", Some("org_7"), fn(_, u, _, _) {
+    if u.ends_with("/api/user") {
+      Ok((200, "{\"email\":\"lin@example.com\"}"))
+    } else {
+      Ok((200, "[{\"id\":\"org_1\",\"name\":\"Other\"},{\"id\":\"org_7\",\"name\":\"Acme Team\"}]"))
+    }
+  })
+  require(email == Some("lin@example.com"), "opencode email")
+  require(ws == Some("Acme Team"), "opencode workspace")
+}
+
+test "kimi_device_poll_refresh_and_headers" {
+  require(sanitize_ascii_header("  My\nHost\u{0007}  ") == "MyHost", "sanitize_ascii_header")
+  require(sanitize_ascii_header("\n\t") == "unknown", "sanitize_ascii_header fallback")
+
+  let cfg = KimiConfig::{
+    ..KimiConfig::default(),
+    origin: "https://auth.kimi.example",
+    device_name: "dev-box",
+    device_model: "Linux x86_64",
+    os_version: "linux",
+  }
+  let hdrs = kimi_headers(cfg, "dev-id-123")
+  require(hdrs.length() == 6, "kimi_headers length")
+
+  let grant = match start_kimi_device(cfg, "dev-id-123", fn(_, u, _, body) {
+    require(u == "https://auth.kimi.example/api/oauth/device_authorization", "kimi start url")
+    require(body.contains("client_id="), "kimi client_id")
+    Ok((
+      200,
+      "{\"device_code\":\"kd_1\",\"user_code\":\"KIMI-99\",\"verification_uri_complete\":\"https://kimi.example/v\",\"expires_in\":600,\"interval\":5}",
+    ))
+  }) {
+    Ok(g) => g
+    Err(e) => panic("start_kimi_device failed: " + e)
+  }
+  require(grant.device_code == "kd_1", "kimi device_code")
+
+  require(
+    poll_kimi_device(cfg, "dev-id-123", "kd_1", fn(_, _, _, _) {
+      Ok((400, "{\"error\":\"authorization_pending\"}"))
+    }) is Ok(DevicePoll::Pending(false)),
+    "kimi Pending(false)",
+  )
+  require(
+    poll_kimi_device(cfg, "dev-id-123", "kd_1", fn(_, _, _, _) {
+      Ok((400, "{\"error\":\"slow_down\"}"))
+    }) is Ok(DevicePoll::Pending(true)),
+    "kimi Pending(true)",
+  )
+  require(
+    poll_kimi_device(cfg, "dev-id-123", "kd_1", fn(_, _, _, _) {
+      Ok((400, "{\"error\":\"expired_token\"}"))
+    }) is Ok(DevicePoll::Error("expired_token")),
+    "kimi Error",
+  )
+  let tok_res = poll_kimi_device(cfg, "dev-id-123", "kd_1", fn(_, _, _, _) {
+    Ok((200, "{\"access_token\":\"km_a\",\"refresh_token\":\"km_r\",\"expires_in\":900}"))
+  })
+  require(tok_res is Ok(DevicePoll::Token(_)), "kimi Token")
+
+  // Refresh 401 with raw provider body must be scrubbed by safe_oauth_error_code
+  let r_401 = refresh_kimi_token(cfg, "dev-id-123", "km_r", fn(_, _, _, _) {
+    Ok((401, "{\"message\":\"internal secret token leak\"}"))
+  })
+  require(r_401 is Err(RenewError::Refused(401, "HTTP 401")), "kimi scrubbed Refused(401)")
+
+  let r_400 = refresh_kimi_token(cfg, "dev-id-123", "km_r", fn(_, _, _, _) {
+    Ok((400, "{\"error\":\"invalid_grant\"}"))
+  })
+  require(
+    r_400 is Err(RenewError::Refused(400, "HTTP 400 (invalid_grant)")),
+    "kimi whitelisted Refused(400)",
+  )
+
+  let r_503 = refresh_kimi_token(cfg, "dev-id-123", "km_r", fn(_, _, _, _) {
+    Ok((503, "{\"message\":\"backend overloaded secret\"}"))
+  })
+  require(r_503 is Err(RenewError::Transient("HTTP 503")), "kimi scrubbed Transient(503)")
+}
+
+test "copilot_device_and_session_exchange" {
+  let cfg = CopilotConfig::default()
+  let grant = match start_copilot_device(cfg, fn(_, _, _, body) {
+    require(body.contains("scope=read%3Auser"), "copilot scope")
+    Ok((200, "{\"device_code\":\"gh_dc\",\"user_code\":\"1234-5678\",\"expires_in\":900,\"interval\":5}"))
+  }) {
+    Ok(g) => g
+    Err(e) => panic("start_copilot_device failed: " + e)
+  }
+  require(grant.verification_url == cfg.verify_url, "copilot default verify_url fallback")
+
+  require(
+    poll_copilot_device(cfg, "gh_dc", fn(_, _, _, _) {
+      Ok((200, "{\"error\":\"authorization_pending\"}"))
+    }) is Ok(DevicePoll::Pending(false)),
+    "copilot Pending(false)",
+  )
+  require(
+    poll_copilot_device(cfg, "gh_dc", fn(_, _, _, _) {
+      Ok((200, "{\"error\":\"slow_down\"}"))
+    }) is Ok(DevicePoll::Pending(true)),
+    "copilot Pending(true)",
+  )
+  require(
+    poll_copilot_device(cfg, "gh_dc", fn(_, _, _, _) {
+      Ok((200, "{\"access_token\":\"gho_token_123\"}"))
+    }) is Ok(DevicePoll::Token(_)),
+    "copilot Token",
+  )
+
+  let sess = match exchange_copilot_token(cfg, "gho_token_123", fn(method, u, hdrs, _) {
+    require(method == "GET", "copilot exchange method")
+    require(u == cfg.copilot_token_url, "copilot exchange url")
+    require(hdrs.length() == 4, "copilot exchange headers")
+    Ok((
+      200,
+      "{\"token\":\"tid=abc;exp=1900000000\",\"expires_at\":1900000000,\"endpoints\":{\"api\":\"https://api.individual.githubcopilot.com\"}}",
+    ))
+  }) {
+    Ok(s) => s
+    Err(_) => panic("exchange_copilot_token failed")
+  }
+  require(sess.token == "tid=abc;exp=1900000000", "copilot session token")
+  require(sess.expires_at_ms == 1900000000000L, "copilot expires_at_ms")
+  require(sess.api_base_url == "https://api.individual.githubcopilot.com", "copilot api_base_url")
+
+  let ref_err = exchange_copilot_token(cfg, "bad_tok", fn(_, _, _, _) {
+    Ok((401, "{\"message\":\"Bad credentials\"}"))
+  })
+  require(ref_err is Err(RenewError::Refused(401, "HTTP 401")), "copilot Refused(401)")
+
+  let tr_err = exchange_copilot_token(cfg, "gho_tok", fn(_, _, _, _) {
+    Ok((503, "service unavailable"))
+  })
+  require(tr_err is Err(RenewError::Transient("HTTP 503")), "copilot Transient(503)")
+}
+
+test "codex_authorize_exchange_refresh_and_cli_import" {
+  let cfg = CodexConfig::default()
+  let pkce = PkceChallenge::{
+    verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    state: "state_123",
+  }
+  let auth_url = codex_authorize_url(cfg, pkce)
+  require(auth_url.starts_with(cfg.authorize_url + "?"), "codex authorize prefix")
+  require(auth_url.contains("code_challenge_method=S256"), "codex S256 param")
+  require(auth_url.contains("codex_cli_simplified_flow=true"), "codex simplified flow param")
+  require(auth_url.contains("id_token_add_organizations=true"), "codex orgs param")
+
+  let jwt = make_test_jwt(
+    "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_codex_42\"}}",
+  )
+  let exchanged = match exchange_codex_code(cfg, "code_99", pkce.verifier, fn(_, _, _, body) {
+    require(body.contains("grant_type=authorization_code"), "codex exchange grant_type")
+    require(body.contains("code_verifier="), "codex exchange verifier")
+    Ok((
+      200,
+      "{\"access_token\":\"" + jwt + "\",\"refresh_token\":\"rt_1\",\"expires_in\":3600}",
+    ))
+  }) {
+    Ok(t) => t
+    Err(e) => panic("exchange_codex_code failed: " + e)
+  }
+  require(exchanged.account_id == Some("acct_codex_42"), "codex account_id from JWT")
+  require(exchanged.refresh_token == "rt_1", "codex refresh_token")
+
+  // Refresh omitting refresh_token preserves previous refresh_token
+  let refreshed = match refresh_codex_token(cfg, "rt_1", fn(_, _, _, _) {
+    Ok((200, "{\"access_token\":\"" + jwt + "\",\"expires_in\":1800}"))
+  }) {
+    Ok(t) => t
+    Err(_) => panic("refresh_codex_token failed")
+  }
+  require(refreshed.refresh_token == "rt_1", "codex refresh preserves previous refresh_token")
+  require(refreshed.account_id == Some("acct_codex_42"), "codex refreshed account_id")
+
+  let r401 = refresh_codex_token(cfg, "rt_1", fn(_, _, _, _) {
+    Ok((401, "{\"error\":\"invalid_grant\"}"))
+  })
+  require(
+    r401 is Err(RenewError::Refused(401, "HTTP 401 (invalid_grant)")),
+    "codex Refused(401)",
+  )
+
+  let r503 = refresh_codex_token(cfg, "rt_1", fn(_, _, _, _) {
+    Ok((503, "upstream timeout"))
+  })
+  require(r503 is Err(RenewError::Transient("HTTP 503")), "codex Transient(503)")
+
+  let cli_auth = match parse_codex_cli_auth(
+    "{\"tokens\":{\"access_token\":\"tok_a\",\"refresh_token\":\"tok_r\",\"account_id\":\"acct_cli_1\"}}",
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth returned None")
+  }
+  require(cli_auth.access_token == "tok_a", "cli access_token")
+  require(cli_auth.refresh_token == "tok_r", "cli refresh_token")
+  require(cli_auth.account_id == Some("acct_cli_1"), "cli account_id")
+
+  // Fallback to JWT when account_id field omitted
+  let cli_jwt_auth = match parse_codex_cli_auth(
+    "{\"tokens\":{\"access_token\":\"" + jwt + "\",\"refresh_token\":\"tok_r2\"}}",
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth jwt fallback returned None")
+  }
+  require(cli_jwt_auth.account_id == Some("acct_codex_42"), "cli jwt account_id fallback")
+  require(parse_codex_cli_auth("{bad json") is None, "invalid json returns None")
+}

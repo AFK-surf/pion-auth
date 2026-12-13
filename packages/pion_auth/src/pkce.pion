@@ -1,0 +1,117 @@
+import "base64"
+import "crypto"
+import "json"
+import "rand"
+import "url"
+
+/// RFC 7636 PKCE (S256), OAuth callback parsing, and JWT payload inspection.
+
+pub struct PkceChallenge {
+  pub verifier : String
+  pub challenge : String
+  pub state : String
+}
+
+/// Computes the RFC 7636 S256 code challenge (`BASE64URL-NOPAD(SHA256(ASCII(verifier)))`).
+pub fn pkce_s256(verifier : String) -> String {
+  base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
+}
+
+/// Generates a fresh 256-bit PKCE verifier, S256 challenge, and 256-bit state nonce using the OS CSPRNG.
+pub fn generate_pkce(w : World) -> Result[PkceChallenge, String] {
+  let verifier_bytes = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err("CSPRNG failed: " + e.to_string())
+  }
+  let state_bytes = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err("CSPRNG failed: " + e.to_string())
+  }
+  let verifier = base64::url_encode_no_pad(verifier_bytes)
+  let challenge = pkce_s256(verifier)
+  let state = base64::url_encode_no_pad(state_bytes)
+  Ok(PkceChallenge::{ verifier: verifier, challenge: challenge, state: state })
+}
+
+fn extract_callback_query(trimmed : String) -> Option[String] {
+  let no_frag = match trimmed.index_of("#") {
+    i if i >= 0 => trimmed.slice(0, i)
+    _ => trimmed
+  }
+  let qpos = no_frag.index_of("?")
+  if qpos >= 0 {
+    return Some(no_frag.slice(qpos + 1, no_frag.length()))
+  }
+  if no_frag.contains("=") {
+    return Some(no_frag)
+  }
+  None
+}
+
+/// Parses an OAuth callback from a full redirect URL, a query string, or a bare authorization code.
+/// Rejects `error=` responses and mismatched `state` values when query parameters are present.
+pub fn parse_oauth_callback(raw : String, expected_state : String) -> Result[String, String] {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return Err("empty OAuth callback")
+  }
+  match extract_callback_query(trimmed) {
+    None => {
+      if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("/") {
+        return Err("missing authorization code")
+      }
+      Ok(trimmed)
+    }
+    Some(query) => {
+      let params = url::QueryParams::parse(query)
+      match params.get("error") {
+        Some(err_code) if err_code != "" => {
+          match params.get("error_description") {
+            Some(desc) if desc != "" => return Err("OAuth error: " + err_code + " (" + desc + ")")
+            _ => return Err("OAuth error: " + err_code)
+          }
+        }
+        _ => ()
+      }
+      if expected_state != "" {
+        match params.get("state") {
+          Some(got) if got == expected_state => ()
+          Some(_) => return Err("OAuth state mismatch")
+          None => return Err("missing OAuth state")
+        }
+      }
+      match params.get("code") {
+        Some(code) if code != "" => Ok(code)
+        _ => Err("missing authorization code")
+      }
+    }
+  }
+}
+
+/// Decodes the Base64URL payload segment of a JWT into a `json::Json` value.
+/// Does not verify signatures; intended for extracting claims from provider-returned tokens.
+pub fn jwt_payload_json(jwt : String) -> Option[json::Json] {
+  let parts = jwt.split(".")
+  if parts.length() != 3 {
+    return None
+  }
+  let payload = parts[1]
+  if payload == "" {
+    return None
+  }
+  let decoded = if payload.contains("=") {
+    match base64::url_decode(payload) {
+      Ok(b) => b
+      Err(_) => return None
+    }
+  } else {
+    match base64::url_decode_no_pad(payload) {
+      Ok(b) => b
+      Err(_) => return None
+    }
+  }
+  match json::parse_bytes(decoded) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}

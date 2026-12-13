@@ -1,0 +1,207 @@
+import "json"
+
+/// OpenCode Console / Go — RFC 8628 Device Authorization Grant and token refresh.
+
+pub struct OpenCodeConfig {
+  pub origin : String
+  pub client_id : String
+  pub user_agent : String
+}
+
+pub fn OpenCodeConfig::default() -> OpenCodeConfig {
+  OpenCodeConfig::{
+    origin: "https://opencode.ai/console",
+    client_id: "pion-auth",
+    user_agent: "pion-auth",
+  }
+}
+
+fn opencode_error_of(status : Int, body : json::Json) -> String {
+  match json_opt_non_empty(body, "error") {
+    Some(e) => e
+    None => match json_opt_non_empty(body, "_tag") {
+      Some(t) => t
+      None => "HTTP " + status.to_string()
+    }
+  }
+}
+
+fn opencode_token_of(body : json::Json) -> Option[TokenSet] {
+  let access = match json_opt_non_empty(body, "access_token") {
+    Some(s) => s
+    None => return None
+  }
+  let refresh = match json_opt_non_empty(body, "refresh_token") {
+    Some(s) => s
+    None => return None
+  }
+  let expires_sec = match body.get_i64("expires_in") {
+    Some(n) if n > 0L => n
+    _ => match body.get_f64("expires_in") {
+      Some(f) if f > 0.0 => f.to_int64()
+      _ => return None
+    }
+  }
+  Some(TokenSet::{
+    access_token: access,
+    refresh_token: refresh,
+    expires_in_ms: expires_sec * 1000L,
+    org_id: json_opt_non_empty(body, "org_id"),
+    account_id: None,
+  })
+}
+
+fn opencode_post_form(
+  cfg : OpenCodeConfig,
+  path : String,
+  form : Array[(String, String)],
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[(Int, json::Json), String] {
+  let base = strip_trailing_slash(cfg.origin)
+  let headers = [
+    ("content-type", "application/x-www-form-urlencoded"),
+    ("accept", "application/json"),
+    ("user-agent", cfg.user_agent),
+  ]
+  let (status, text) = http("POST", base + path, headers, form_encode(form))?
+  Ok((status, parse_json_or_null(text)))
+}
+
+/// Starts an OpenCode Console device authorization grant (`POST {origin}/auth/device/code`).
+pub fn start_opencode_device(
+  cfg : OpenCodeConfig,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DeviceGrant, String] {
+  let (status, body) = opencode_post_form(
+    cfg,
+    "/auth/device/code",
+    [("client_id", cfg.client_id), ("supports_org_scope", "true")],
+    http,
+  )?
+  let device_code = json_opt_non_empty(body, "device_code").unwrap_or("")
+  let user_code = json_opt_non_empty(body, "user_code").unwrap_or("")
+  let verif = match json_opt_non_empty(body, "verification_uri_complete") {
+    Some(s) => s
+    None => json_opt_non_empty(body, "verification_uri").unwrap_or("")
+  }
+  if status != 200 || device_code == "" || user_code == "" || verif == "" {
+    return Err(opencode_error_of(status, body))
+  }
+  let base = strip_trailing_slash(cfg.origin)
+  Ok(DeviceGrant::{
+    device_code: device_code,
+    user_code: user_code,
+    verification_url: resolve_url(base, verif),
+    expires_in_ms: json_seconds_or(body, "expires_in", 600L) * 1000L,
+    interval_ms: json_seconds_or(body, "interval", 5L) * 1000L,
+  })
+}
+
+/// Polls an OpenCode Console device token (`POST {origin}/auth/device/token`).
+pub fn poll_opencode_device(
+  cfg : OpenCodeConfig,
+  device_code : String,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DevicePoll, String] {
+  let (status, body) = opencode_post_form(
+    cfg,
+    "/auth/device/token",
+    [
+      ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+      ("device_code", device_code),
+      ("client_id", cfg.client_id),
+    ],
+    http,
+  )?
+  if status == 200 {
+    match opencode_token_of(body) {
+      Some(tok) => return Ok(DevicePoll::Token(tok))
+      None => ()
+    }
+  }
+  let err = opencode_error_of(status, body)
+  if err == "authorization_pending" {
+    return Ok(DevicePoll::Pending(false))
+  }
+  if err == "slow_down" {
+    return Ok(DevicePoll::Pending(true))
+  }
+  Ok(DevicePoll::Error(err))
+}
+
+/// Refreshes an OpenCode Console token pair (`POST {origin}/auth/device/token`).
+pub fn refresh_opencode_token(
+  cfg : OpenCodeConfig,
+  refresh_token : String,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[TokenSet, RenewError] {
+  let (status, body) = match opencode_post_form(
+    cfg,
+    "/auth/device/token",
+    [
+      ("grant_type", "refresh_token"),
+      ("refresh_token", refresh_token),
+      ("client_id", cfg.client_id),
+    ],
+    http,
+  ) {
+    Ok(r) => r
+    Err(e) => return Err(RenewError::Transient(e))
+  }
+  if status == 200 {
+    match opencode_token_of(body) {
+      Some(tok) => return Ok(tok)
+      None => ()
+    }
+  }
+  let err = opencode_error_of(status, body)
+  if is_refused_status(status) {
+    return Err(RenewError::Refused(status, err))
+  }
+  Err(RenewError::Transient(err))
+}
+
+/// Fetches OpenCode Console user email (`GET /api/user`) and workspace name (`GET /api/orgs`).
+pub fn fetch_opencode_account(
+  cfg : OpenCodeConfig,
+  access_token : String,
+  org_id : Option[String],
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> (Option[String], Option[String]) {
+  let base = strip_trailing_slash(cfg.origin)
+  let headers = [
+    ("authorization", "Bearer " + access_token),
+    ("accept", "application/json"),
+    ("user-agent", cfg.user_agent),
+  ]
+  let email = match http("GET", base + "/api/user", headers, "") {
+    Ok((st, text)) if st >= 200 && st < 300 => match json::parse(text) {
+      Ok(j) => json_opt_non_empty(j, "email")
+      Err(_) => None
+    }
+    _ => None
+  }
+  let workspace = match org_id {
+    Some(want_org) => match http("GET", base + "/api/orgs", headers, "") {
+      Ok((st, text)) if st >= 200 && st < 300 => match json::parse(text) {
+        Ok(j) => match j.as_array() {
+          Some(orgs) => {
+            let mut found : Option[String] = None
+            for o in orgs {
+              if json_opt_non_empty(o, "id") == Some(want_org) {
+                found = json_opt_non_empty(o, "name")
+                break
+              }
+            }
+            found
+          }
+          None => None
+        }
+        Err(_) => None
+      }
+      _ => None
+    }
+    None => None
+  }
+  (email, workspace)
+}

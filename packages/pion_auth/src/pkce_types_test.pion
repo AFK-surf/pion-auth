@@ -1,0 +1,139 @@
+import "base64"
+import "json"
+
+fn require(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("FAIL: " + msg)
+  }
+}
+
+test "pkce_rfc7636_s256_vector" {
+  // RFC 7636 Appendix B test vector
+  let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  let got = pkce_s256(verifier)
+  require(got == expected, "RFC 7636 S256 mismatch: got " + got)
+}
+
+test "generate_pkce_uses_csprng" (w : World) {
+  let a = match generate_pkce(w) {
+    Ok(v) => v
+    Err(e) => panic("generate_pkce failed: " + e)
+  }
+  let b = match generate_pkce(w) {
+    Ok(v) => v
+    Err(e) => panic("generate_pkce #2 failed: " + e)
+  }
+  require(a.verifier.length() == 43, "32 bytes base64url no-pad must be 43 chars")
+  require(a.state.length() == 43, "32 bytes state must be 43 chars")
+  require(a.challenge == pkce_s256(a.verifier), "challenge must match pkce_s256(verifier)")
+  require(a.verifier != b.verifier, "two verifiers must differ")
+  require(a.state != b.state, "two states must differ")
+}
+
+test "form_encode_and_resolve_url" {
+  let encoded = form_encode([
+    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+    ("scope", "openid profile email"),
+    ("redirect_uri", "http://localhost:1455/auth/callback"),
+  ])
+  require(
+    encoded ==
+    "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&scope=openid%20profile%20email&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+    "unexpected form_encode output: " + encoded,
+  )
+  require(
+    resolve_url("https://example.com/console", "/auth/verify?code=123") ==
+    "https://example.com/auth/verify?code=123",
+    "relative leading-slash resolve_url failed",
+  )
+  require(
+    resolve_url("https://example.com/console", "auth/verify") ==
+    "https://example.com/auth/verify",
+    "relative path resolve_url failed",
+  )
+  require(
+    resolve_url("https://example.com/console", "https://other.test/ok") ==
+    "https://other.test/ok",
+    "absolute resolve_url must pass through",
+  )
+}
+
+test "safe_oauth_error_code_scrubs_raw_body" {
+  require(
+    safe_oauth_error_code(400, "invalid_grant") == "HTTP 400 (invalid_grant)",
+    "whitelisted error code with status failed",
+  )
+  require(
+    safe_oauth_error_code(401, "secret internal stack trace token=xyz") == "HTTP 401",
+    "arbitrary error body must be scrubbed",
+  )
+  require(
+    safe_oauth_error_code(0, "temporarily_unavailable") == "temporarily_unavailable",
+    "whitelisted code without status failed",
+  )
+  require(
+    safe_oauth_error_code(0, "dial tcp 10.0.0.1:443 refused") == "network_error",
+    "raw network error must become network_error",
+  )
+}
+
+test "token_is_due_margins" {
+  // Half-life (600s) > min_margin (300s) -> due when < 600s left
+  require(!token_is_due(1000000L, 1200000L, 350000L), "650s remaining should not be due")
+  require(token_is_due(1000000L, 1200000L, 450000L), "550s remaining should be due")
+  // Half-life (100s) < min_margin (300s) -> due when < 300s left
+  require(!token_is_due(1000000L, 200000L, 650000L), "350s remaining should not be due")
+  require(token_is_due(1000000L, 200000L, 750000L), "250s remaining should be due")
+}
+
+test "parse_oauth_callback_variants" {
+  let ok_url = parse_oauth_callback(
+    "http://localhost:1455/auth/callback?code=abc_123&state=st_ok#ignored",
+    "st_ok",
+  )
+  require(ok_url == Ok("abc_123"), "full callback URL parse failed")
+
+  let ok_query = parse_oauth_callback("code=q_456&state=st_ok", "st_ok")
+  require(ok_query == Ok("q_456"), "query-only callback parse failed")
+
+  let ok_bare = parse_oauth_callback("  bare_code_789  ", "st_ok")
+  require(ok_bare == Ok("bare_code_789"), "bare code parse failed")
+
+  let bad_state = parse_oauth_callback(
+    "http://localhost:1455/auth/callback?code=abc&state=wrong",
+    "st_ok",
+  )
+  require(bad_state is Err(_), "state mismatch must fail")
+
+  let err_resp = parse_oauth_callback(
+    "http://localhost:1455/auth/callback?error=access_denied&error_description=user+cancelled&state=st_ok",
+    "st_ok",
+  )
+  require(err_resp is Err(_), "OAuth error callback must fail")
+
+  let empty_resp = parse_oauth_callback("   ", "st_ok")
+  require(empty_resp is Err(_), "empty callback must fail")
+}
+
+test "jwt_payload_json_extracts_claims" {
+  let hdr = base64::url_encode_no_pad("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".to_bytes())
+  let payload_src = "{\"email\":\"lin@example.com\",\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_99\"}}"
+  let pay = base64::url_encode_no_pad(payload_src.to_bytes())
+  let jwt = hdr + "." + pay + ".signature"
+  let parsed = match jwt_payload_json(jwt) {
+    Some(j) => j
+    None => panic("jwt_payload_json returned None")
+  }
+  require(parsed.get_str("email") == Some("lin@example.com"), "email claim mismatch")
+  require(parsed.get_i64("exp") == Some(1900000000L), "exp claim mismatch")
+  let auth_obj = match parsed.get("https://api.openai.com/auth") {
+    Some(v) => v
+    None => panic("missing auth claim object")
+  }
+  require(
+    auth_obj.get_str("chatgpt_account_id") == Some("acct_test_99"),
+    "chatgpt_account_id claim mismatch",
+  )
+  require(jwt_payload_json("not-a-jwt") is None, "invalid JWT must return None")
+}

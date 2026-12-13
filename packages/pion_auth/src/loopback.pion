@@ -1,0 +1,210 @@
+import "http1"
+import "net"
+
+/// Local `127.0.0.1` loopback HTTP server for receiving OAuth browser redirect callbacks.
+
+let LOOPBACK_MAX_REQ_BYTES : Int = 16384
+
+pub struct LoopbackServer {
+  fd : Int
+  port : Int
+}
+
+pub fn LoopbackServer::port(self : LoopbackServer) -> Int {
+  self.port
+}
+
+pub fn LoopbackServer::close(self : LoopbackServer, w : World) -> Unit {
+  if self.fd >= 0 {
+    tcp_close(w, self.fd)
+  }
+}
+
+/// Binds a local TCP listener on `127.0.0.1:<port>` (`port = 0` chooses an ephemeral port).
+pub fn listen_loopback(w : World, port : Int) -> Result[(LoopbackServer, Int), String] {
+  let fd = tcp_listen(w, "127.0.0.1", port)
+  if fd < 0 {
+    return Err("failed to bind 127.0.0.1:" + port.to_string())
+  }
+  let bound_port = tcp_local_port(w, fd)
+  if bound_port <= 0 {
+    tcp_close(w, fd)
+    return Err("failed to query local loopback port")
+  }
+  Ok((LoopbackServer::{ fd: fd, port: bound_port }, bound_port))
+}
+
+fn write_loopback_response(
+  w : World,
+  fd : Int,
+  status : Int,
+  reason : String,
+  html_body : String,
+) -> Unit {
+  let body_bytes = html_body.to_bytes()
+  let headers = [
+    http1::Header::new("Content-Type", "text/html; charset=utf-8"),
+    http1::Header::new("Content-Length", body_bytes.length().to_string()),
+    http1::Header::new("Connection", "close"),
+    http1::Header::new("Cache-Control", "no-store"),
+  ]
+  match http1::encode_response(http1::Version::Http11, status, reason, headers) {
+    Ok(head_bytes) => {
+      let _ = tcp_write(w, fd, head_bytes.to_string())
+      let _ = tcp_write(w, fd, html_body)
+    }
+    Err(_) => ()
+  }
+}
+
+fn read_loopback_request(w : World, fd : Int, deadline : Int64) -> Result[http1::Request, String] {
+  let poller = net::poller_new(w)?
+  if !tcp_set_nonblock(w, fd, true) || !net::poller_add(w, poller, fd, net::EV_READ) {
+    net::poller_close(w, poller)
+    return Err("failed to poll callback socket")
+  }
+  let buf = StringBuilder::new()
+  while buf.length() <= LOOPBACK_MAX_REQ_BYTES {
+    let out = StringBuilder::new()
+    match net::tcp_read_nb_result(w, fd, out, 4096) {
+      Bytes(_) => {
+        buf.write_bytes(out.take_bytes())
+        match http1::parse_request(buf.to_bytes()) {
+          Ok(http1::ParseStatus::Complete(req, _)) => {
+            net::poller_close(w, poller)
+            let _ = tcp_set_nonblock(w, fd, false)
+            return Ok(req)
+          }
+          Ok(http1::ParseStatus::Partial) => ()
+          Err(e) => {
+            net::poller_close(w, poller)
+            return Err(http1::http_error_string(e))
+          }
+        }
+      }
+      Eof => {
+        net::poller_close(w, poller)
+        return Err("client closed before sending callback request")
+      }
+      Error => {
+        net::poller_close(w, poller)
+        return Err("callback socket read error")
+      }
+      WouldBlock => {
+        let rem = deadline - clock_now_ms(w)
+        if rem <= 0L {
+          net::poller_close(w, poller)
+          return Err("timed out reading OAuth callback")
+        }
+        let wait_ms = if rem > 2147483647L { 2147483647 } else { rem.to_int() }
+        if net::poller_wait(w, poller, wait_ms) <= 0 {
+          net::poller_close(w, poller)
+          return Err("timed out reading OAuth callback")
+        }
+      }
+    }
+  }
+  net::poller_close(w, poller)
+  Err("OAuth callback request too large")
+}
+
+fn is_callback_path(path : String) -> Bool {
+  let clean = match path.index_of("?") {
+    i if i >= 0 => path.slice(0, i)
+    _ => path
+  }
+  clean == "/auth/callback" || clean == "/callback"
+}
+
+/// Waits up to `timeout_ms` for an OAuth redirect on `/auth/callback`, responds with a minimal
+/// HTML page, closes the listener, and returns the validated authorization code.
+pub fn wait_callback(
+  w : World,
+  srv : LoopbackServer,
+  expected_state : String,
+  timeout_ms : Int64,
+) -> Result[String, String] {
+  let effective_timeout = if timeout_ms <= 0L { 120000L } else { timeout_ms }
+  let deadline = clock_now_ms(w) + effective_timeout
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      srv.close(w)
+      return Err(e)
+    }
+  }
+  if !tcp_set_nonblock(w, srv.fd, true) || !net::poller_add(w, poller, srv.fd, net::EV_READ) {
+    net::poller_close(w, poller)
+    srv.close(w)
+    return Err("failed to poll loopback listener")
+  }
+  let mut result : Result[String, String] = Err("timed out waiting for OAuth callback")
+  while true {
+    match net::tcp_accept_nb_result(w, srv.fd) {
+      Accepted(client_fd) => {
+        match read_loopback_request(w, client_fd, deadline) {
+          Ok(req) => {
+            if !is_callback_path(req.path) {
+              write_loopback_response(
+                w,
+                client_fd,
+                404,
+                "Not Found",
+                "<!doctype html><html><body>Not Found</body></html>",
+              )
+              tcp_close(w, client_fd)
+              continue
+            }
+            match parse_oauth_callback(req.path, expected_state) {
+              Ok(code) => {
+                write_loopback_response(
+                  w,
+                  client_fd,
+                  200,
+                  "OK",
+                  "<!doctype html><html><body><h1>Authentication complete</h1><p>You may close this window and return to the terminal.</p></body></html>",
+                )
+                tcp_close(w, client_fd)
+                result = Ok(code)
+                break
+              }
+              Err(e) => {
+                write_loopback_response(
+                  w,
+                  client_fd,
+                  400,
+                  "Bad Request",
+                  "<!doctype html><html><body><h1>Authentication failed</h1><p>Please return to the terminal for details.</p></body></html>",
+                )
+                tcp_close(w, client_fd)
+                result = Err(e)
+                break
+              }
+            }
+          }
+          Err(_) => {
+            tcp_close(w, client_fd)
+            continue
+          }
+        }
+      }
+      WouldBlock => {
+        let rem = deadline - clock_now_ms(w)
+        if rem <= 0L {
+          break
+        }
+        let wait_ms = if rem > 2147483647L { 2147483647 } else { rem.to_int() }
+        if net::poller_wait(w, poller, wait_ms) <= 0 {
+          break
+        }
+      }
+      Error => {
+        result = Err("loopback accept failed")
+        break
+      }
+    }
+  }
+  net::poller_close(w, poller)
+  srv.close(w)
+  result
+}
