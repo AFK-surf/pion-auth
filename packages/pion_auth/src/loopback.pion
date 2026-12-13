@@ -5,6 +5,7 @@ import "pion_auth_core"
 /// Local `127.0.0.1` loopback HTTP server for receiving OAuth browser redirect callbacks.
 
 let LOOPBACK_MAX_REQ_BYTES : Int = 16384
+let LOOPBACK_CLIENT_READ_TIMEOUT_MS : Int64 = 3000L
 
 pub struct LoopbackServer {
   fd : Int
@@ -143,7 +144,18 @@ pub fn wait_callback(
   while true {
     match net::tcp_accept_nb_result(w, srv.fd) {
       Accepted(client_fd) => {
-        match read_loopback_request(w, client_fd, deadline) {
+        let now = clock_now_ms(w)
+        let rem = deadline - now
+        if rem <= 0L {
+          tcp_close(w, client_fd)
+          break
+        }
+        let client_timeout = if rem < LOOPBACK_CLIENT_READ_TIMEOUT_MS {
+          rem
+        } else {
+          LOOPBACK_CLIENT_READ_TIMEOUT_MS
+        }
+        match read_loopback_request(w, client_fd, now + client_timeout) {
           Ok(req) => {
             if !is_callback_path(req.path) {
               write_loopback_response(
@@ -170,16 +182,27 @@ pub fn wait_callback(
                 break
               }
               Err(e) => {
+                if e.starts_with("OAuth error:") {
+                  write_loopback_response(
+                    w,
+                    client_fd,
+                    400,
+                    "Bad Request",
+                    "<!doctype html><html><body><h1>Authentication failed</h1><p>Please return to the terminal for details.</p></body></html>",
+                  )
+                  tcp_close(w, client_fd)
+                  result = Err(e)
+                  break
+                }
                 write_loopback_response(
                   w,
                   client_fd,
                   400,
                   "Bad Request",
-                  "<!doctype html><html><body><h1>Authentication failed</h1><p>Please return to the terminal for details.</p></body></html>",
+                  "<!doctype html><html><body><h1>Invalid callback request</h1><p>Ignoring unexpected callback parameters; waiting for the active login flow.</p></body></html>",
                 )
                 tcp_close(w, client_fd)
-                result = Err(e)
-                break
+                continue
               }
             }
           }

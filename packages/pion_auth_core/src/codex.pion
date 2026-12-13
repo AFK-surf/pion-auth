@@ -139,8 +139,17 @@ pub fn refresh_codex_token(
   Err(RenewError::Transient(safe))
 }
 
-/// Parses an existing Codex CLI `auth.json` (`tokens.access_token`, `tokens.refresh_token`, `tokens.account_id`).
-pub fn parse_codex_cli_auth(raw_json : String) -> Option[TokenSet] {
+fn codex_exp_ms_from_tokens(access_token : String, id_token : Option[String]) -> Option[Int64] {
+  match jwt_exp_ms(access_token) {
+    Some(exp_ms) => Some(exp_ms)
+    None => match id_token {
+      Some(idt) => jwt_exp_ms(idt)
+      None => None
+    }
+  }
+}
+
+fn parse_codex_cli_auth_inner(raw_json : String, now_ms : Option[Int64]) -> Option[TokenSet] {
   let root = match parse_json(raw_json) {
     Ok(v) => v
     Err(_) => return None
@@ -159,11 +168,29 @@ pub fn parse_codex_cli_auth(raw_json : String) -> Option[TokenSet] {
     Some(id) => Some(id)
     None => codex_account_id_from_tokens(access, id_token)
   }
+  let expires_in_ms = match now_ms {
+    Some(now) => match codex_exp_ms_from_tokens(access, id_token) {
+      Some(exp_ms) if exp_ms > now => exp_ms - now
+      _ => 0L
+    }
+    None => 0L
+  }
   Some(TokenSet::{
     access_token: access,
     refresh_token: refresh,
-    expires_in_ms: 0L,
+    expires_in_ms: expires_in_ms,
     org_id: None,
     account_id: account_id,
   })
+}
+
+/// Parses an existing Codex CLI `auth.json` (`tokens.access_token`, `tokens.refresh_token`, `tokens.account_id`).
+pub fn parse_codex_cli_auth(raw_json : String) -> Option[TokenSet] {
+  parse_codex_cli_auth_inner(raw_json, None)
+}
+
+/// Parses an existing Codex CLI `auth.json` and computes `expires_in_ms` relative to `now_ms`
+/// from the JWT `exp` claim of `tokens.access_token` (falling back to `tokens.id_token`).
+pub fn parse_codex_cli_auth_at(raw_json : String, now_ms : Int64) -> Option[TokenSet] {
+  parse_codex_cli_auth_inner(raw_json, Some(now_ms))
 }

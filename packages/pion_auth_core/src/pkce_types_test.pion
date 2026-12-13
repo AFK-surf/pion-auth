@@ -115,11 +115,25 @@ test "parse_oauth_callback_variants" {
 
 test "jwt_payload_helpers_extract_claims" {
   let hdr = b64url_encode("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".to_bytes())
-  let payload_src = "{\"email\":\"lin@example.com\",\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_99\"}}"
+  let payload_src = "{\"email\":\"lin@example.com\",\"exp\":4102444800,\"flt\":12.5,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_99\"}}"
   let pay = b64url_encode(payload_src.to_bytes())
   let jwt = hdr + "." + pay + ".signature"
   require(jwt_payload_get_str(jwt, "email") == Some("lin@example.com"), "email claim mismatch")
+  require(jwt_payload_get_i64(jwt, "exp") == Some(4102444800L), "exp i64 claim mismatch")
+  require(jwt_payload_get_i64(jwt, "email") is None, "string claim must return None for get_i64")
+  require(jwt_payload_get_i64(jwt, "flt") is None, "float claim must return None for get_i64")
+  require(jwt_payload_get_i64(jwt, "missing") is None, "missing claim must return None for get_i64")
+  require(jwt_exp_ms(jwt) == Some(4102444800000L), "jwt_exp_ms mismatch")
   require(extract_chatgpt_account_id(jwt) == Some("acct_test_99"), "chatgpt_account_id mismatch")
   require(jwt_payload_get_str("not-a-jwt", "email") is None, "invalid JWT must return None")
+  require(jwt_payload_get_i64("not-a-jwt", "exp") is None, "invalid JWT get_i64 must return None")
+  require(jwt_exp_ms("not-a-jwt") is None, "invalid JWT exp_ms must return None")
   require(extract_chatgpt_account_id("not-a-jwt") is None, "invalid JWT account_id must return None")
+
+  let zero_exp_jwt = hdr + "." + b64url_encode("{\"exp\":0}".to_bytes()) + ".sig"
+  require(jwt_exp_ms(zero_exp_jwt) is None, "exp=0 must return None")
+  let neg_exp_jwt = hdr + "." + b64url_encode("{\"exp\":-10}".to_bytes()) + ".sig"
+  require(jwt_exp_ms(neg_exp_jwt) is None, "negative exp must return None")
+  let no_exp_jwt = hdr + "." + b64url_encode("{\"sub\":\"u1\"}".to_bytes()) + ".sig"
+  require(jwt_exp_ms(no_exp_jwt) is None, "missing exp must return None")
 }

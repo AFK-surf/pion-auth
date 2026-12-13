@@ -44,5 +44,24 @@ test "jwt_payload_json_extracts_claims" {
     auth_obj.get_str("chatgpt_account_id") == Some("acct_test_99"),
     "chatgpt_account_id claim mismatch",
   )
+  require(
+    pion_auth_core::jwt_payload_get_i64(jwt, "exp") == Some(1900000000L),
+    "jwt_payload_get_i64 mismatch",
+  )
+  require(
+    pion_auth_core::jwt_exp_ms(jwt) == Some(1900000000000L),
+    "jwt_exp_ms mismatch",
+  )
+  let imported = match pion_auth_core::parse_codex_cli_auth_at(
+    "{\"tokens\":{\"access_token\":\"" + jwt + "\",\"refresh_token\":\"r_re\"}}",
+    1899999000000L,
+  ) {
+    Some(t) => t
+    None => panic("parse_codex_cli_auth_at returned None")
+  }
+  require(
+    imported.expires_in_ms == 1000000L,
+    "parse_codex_cli_auth_at expires_in_ms mismatch",
+  )
   require(jwt_payload_json("not-a-jwt") is None, "invalid JWT must return None")
 }
