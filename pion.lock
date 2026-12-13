@@ -2,20 +2,6 @@
 version = 1
 
 [[package]]
-name = "base64"
-git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
-subdir = "packages/base64"
-
-[[package]]
-name = "crypto"
-git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
-subdir = "packages/crypto"
-
-[[package]]
 name = "http1"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"

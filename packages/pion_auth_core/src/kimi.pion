@@ -1,5 +1,3 @@
-import "json"
-
 /// Kimi Code — RFC 8628 Device Authorization Grant and token refresh.
 
 pub struct KimiConfig {
@@ -56,7 +54,7 @@ pub fn kimi_headers(cfg : KimiConfig, device_id : String) -> Array[(String, Stri
   ]
 }
 
-fn kimi_error_of(status : Int, body : json::Json) -> String {
+fn kimi_error_of(status : Int, body : JsonValue) -> String {
   match json_opt_non_empty(body, "error") {
     Some(e) => e
     None => match json_opt_non_empty(body, "message") {
@@ -66,7 +64,7 @@ fn kimi_error_of(status : Int, body : json::Json) -> String {
   }
 }
 
-fn kimi_token_of(body : json::Json) -> Option[TokenSet] {
+fn kimi_token_of(body : JsonValue) -> Option[TokenSet] {
   let access = match json_opt_non_empty(body, "access_token") {
     Some(s) => s
     None => return None
@@ -92,18 +90,23 @@ fn kimi_post_form(
   form : Array[(String, String)],
   device_id : String,
   http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
-) -> Result[(Int, json::Json), String] {
+) -> Result[(Int, JsonValue), String] {
   let base = strip_trailing_slash(cfg.origin)
   let full_form : Array[(String, String)] = [("client_id", cfg.client_id)]
-  for kv in form {
-    full_form.push(kv)
+  let mut fi = 0
+  while fi < form.length() {
+    full_form.push(form[fi])
+    fi = fi + 1
   }
   let headers : Array[(String, String)] = [
     ("content-type", "application/x-www-form-urlencoded"),
     ("accept", "application/json"),
   ]
-  for kv in kimi_headers(cfg, device_id) {
-    headers.push(kv)
+  let kh = kimi_headers(cfg, device_id)
+  let mut hi = 0
+  while hi < kh.length() {
+    headers.push(kh[hi])
+    hi = hi + 1
   }
   let (status, text) = http("POST", base + path, headers, form_encode(full_form))?
   Ok((status, parse_json_or_null(text)))

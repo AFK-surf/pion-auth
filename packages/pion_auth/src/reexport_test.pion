@@ -1,0 +1,48 @@
+import "pion_auth_core"
+
+fn require(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("FAIL: " + msg)
+  }
+}
+
+test "generate_pkce_uses_csprng" (w : World) {
+  let a = match generate_pkce(w) {
+    Ok(v) => v
+    Err(e) => panic("generate_pkce failed: " + e)
+  }
+  let b = match generate_pkce(w) {
+    Ok(v) => v
+    Err(e) => panic("generate_pkce #2 failed: " + e)
+  }
+  require(a.verifier.length() == 43, "32 bytes base64url no-pad must be 43 chars")
+  require(a.state.length() == 43, "32 bytes state must be 43 chars")
+  require(
+    a.challenge == pion_auth_core::pkce_s256(a.verifier),
+    "challenge must match pkce_s256(verifier)",
+  )
+  require(a.verifier != b.verifier, "two verifiers must differ")
+  require(a.state != b.state, "two states must differ")
+}
+
+test "jwt_payload_json_extracts_claims" {
+  let hdr = pion_auth_core::b64url_encode("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".to_bytes())
+  let payload_src = "{\"email\":\"lin@example.com\",\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_99\"}}"
+  let pay = pion_auth_core::b64url_encode(payload_src.to_bytes())
+  let jwt = hdr + "." + pay + ".signature"
+  let parsed = match jwt_payload_json(jwt) {
+    Some(j) => j
+    None => panic("jwt_payload_json returned None")
+  }
+  require(parsed.get_str("email") == Some("lin@example.com"), "email claim mismatch")
+  require(parsed.get_i64("exp") == Some(1900000000L), "exp claim mismatch")
+  let auth_obj = match parsed.get("https://api.openai.com/auth") {
+    Some(v) => v
+    None => panic("missing auth claim object")
+  }
+  require(
+    auth_obj.get_str("chatgpt_account_id") == Some("acct_test_99"),
+    "chatgpt_account_id claim mismatch",
+  )
+  require(jwt_payload_json("not-a-jwt") is None, "invalid JWT must return None")
+}

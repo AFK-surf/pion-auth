@@ -1,0 +1,73 @@
+import "json"
+import "pion_auth_core"
+import "rand"
+
+/// Re-exports of `pion_auth_core` pure protocol types and functions for full `v0.1.0` compatibility,
+/// plus OS-backed helpers (`generate_pkce`, `jwt_payload_json`).
+
+pub use pion_auth_core::DeviceGrant
+pub use pion_auth_core::DevicePoll
+pub use pion_auth_core::TokenSet
+pub use pion_auth_core::RenewError
+pub use pion_auth_core::form_encode
+pub use pion_auth_core::resolve_url
+pub use pion_auth_core::safe_oauth_error_code
+pub use pion_auth_core::token_is_due
+
+pub use pion_auth_core::PkceChallenge
+pub use pion_auth_core::pkce_s256
+pub use pion_auth_core::pkce_from_random_bytes
+pub use pion_auth_core::parse_oauth_callback
+pub use pion_auth_core::jwt_payload_get_str
+pub use pion_auth_core::extract_chatgpt_account_id
+
+pub use pion_auth_core::OpenCodeConfig
+pub use pion_auth_core::start_opencode_device
+pub use pion_auth_core::poll_opencode_device
+pub use pion_auth_core::refresh_opencode_token
+pub use pion_auth_core::fetch_opencode_account
+
+pub use pion_auth_core::KimiConfig
+pub use pion_auth_core::sanitize_ascii_header
+pub use pion_auth_core::kimi_headers
+pub use pion_auth_core::start_kimi_device
+pub use pion_auth_core::poll_kimi_device
+pub use pion_auth_core::refresh_kimi_token
+
+pub use pion_auth_core::CopilotConfig
+pub use pion_auth_core::CopilotSession
+pub use pion_auth_core::start_copilot_device
+pub use pion_auth_core::poll_copilot_device
+pub use pion_auth_core::exchange_copilot_token
+
+pub use pion_auth_core::CodexConfig
+pub use pion_auth_core::codex_authorize_url
+pub use pion_auth_core::exchange_codex_code
+pub use pion_auth_core::refresh_codex_token
+pub use pion_auth_core::parse_codex_cli_auth
+
+/// Generates a fresh 256-bit PKCE verifier, S256 challenge, and 256-bit state nonce using the OS CSPRNG.
+pub fn generate_pkce(w : World) -> Result[pion_auth_core::PkceChallenge, String] {
+  let verifier_bytes = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err("CSPRNG failed: " + e.to_string())
+  }
+  let state_bytes = match rand::random_bytes(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err("CSPRNG failed: " + e.to_string())
+  }
+  Ok(pion_auth_core::pkce_from_random_bytes(verifier_bytes, state_bytes))
+}
+
+/// Decodes the Base64URL payload segment of a JWT into a `json::Json` value.
+/// Does not verify signatures; intended for extracting claims from provider-returned tokens.
+pub fn jwt_payload_json(jwt : String) -> Option[json::Json] {
+  let raw = match pion_auth_core::jwt_payload_bytes(jwt) {
+    Some(b) => b
+    None => return None
+  }
+  match json::parse_bytes(raw) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}

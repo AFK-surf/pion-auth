@@ -1,0 +1,74 @@
+fn bytes_to_hex(data : Bytes) -> String {
+  let sb = StringBuilder::with_capacity(data.length() * 2)
+  let mut i = 0
+  while i < data.length() {
+    let b = data[i].to_int()
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    sb.write_byte((if hi < 10 { 48 + hi } else { 87 + hi }).to_byte())
+    sb.write_byte((if lo < 10 { 48 + lo } else { 87 + lo }).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "sha256_fips180_4_vectors" {
+  // Empty string
+  require(
+    bytes_to_hex(sha256("".to_bytes())) ==
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256 empty vector",
+  )
+  // "abc"
+  require(
+    bytes_to_hex(sha256("abc".to_bytes())) ==
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "sha256 abc vector",
+  )
+  // 448-bit (56-byte) single-block boundary -> pads to 2 blocks
+  require(
+    bytes_to_hex(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".to_bytes())) ==
+    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    "sha256 56-byte 2-block vector",
+  )
+  // 896-bit (112-byte) multi-block vector
+  let v112 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+  require(
+    bytes_to_hex(sha256(v112.to_bytes())) ==
+    "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+    "sha256 112-byte vector",
+  )
+}
+
+test "b64url_rfc4648_vectors" {
+  // RFC 4648 Section 10 vectors (unpadded)
+  require(b64url_encode("".to_bytes()) == "", "b64url empty")
+  require(b64url_encode("f".to_bytes()) == "Zg", "b64url f")
+  require(b64url_encode("fo".to_bytes()) == "Zm8", "b64url fo")
+  require(b64url_encode("foo".to_bytes()) == "Zm9v", "b64url foo")
+  require(b64url_encode("foob".to_bytes()) == "Zm9vYg", "b64url foob")
+  require(b64url_encode("fooba".to_bytes()) == "Zm9vYmE", "b64url fooba")
+  require(b64url_encode("foobar".to_bytes()) == "Zm9vYmFy", "b64url foobar")
+
+  // URL-safe alphabet check (0xfb, 0xff, 0xbf -> "-_-_" instead of "+/+/" )
+  let sb = StringBuilder::with_capacity(3)
+  sb.write_byte((251).to_byte())
+  sb.write_byte((255).to_byte())
+  sb.write_byte((191).to_byte())
+  let raw_url = sb.to_bytes()
+  let enc_url = b64url_encode(raw_url)
+  require(enc_url == "-_-_", "b64url -/_ alphabet: got " + enc_url)
+  match b64url_decode(enc_url) {
+    Ok(dec) => require(dec == raw_url, "b64url roundtrip failed")
+    Err(e) => panic("b64url_decode failed: " + e)
+  }
+
+  // Decode both unpadded and padded
+  require(b64url_decode("Zm9vYmFy") == Ok("foobar".to_bytes()), "decode foobar")
+  require(b64url_decode("Zm9vYg==") == Ok("foob".to_bytes()), "decode padded foob")
+  require(b64url_decode("Zm9vYg") == Ok("foob".to_bytes()), "decode unpadded foob")
+  require(b64url_decode("Zg==") == Ok("f".to_bytes()), "decode padded f")
+  require(b64url_decode("Zg") == Ok("f".to_bytes()), "decode unpadded f")
+  require(b64url_decode("a") is Err(_), "length mod 4 == 1 must fail")
+  require(b64url_decode("ab+c") is Err(_), "non-url-safe '+' must fail")
+}

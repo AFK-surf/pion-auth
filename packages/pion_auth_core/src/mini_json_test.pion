@@ -1,0 +1,77 @@
+fn require(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("FAIL: " + msg)
+  }
+}
+
+test "mini_json_rfc8259_objects_arrays_primitives" {
+  let src = "{\"str\":\"hello\",\"num\":42,\"neg\":-7,\"flt\":3.5,\"exp\":1.5e2,\"ok\":true,\"no\":false,\"nil\":null,\"arr\":[1,\"two\",{\"nested\":true}]}"
+  let v = match parse_json(src) {
+    Ok(j) => j
+    Err(e) => panic("parse_json failed: " + e)
+  }
+  require(v.get_str("str") == Some("hello"), "str mismatch")
+  require(v.get_i64("num") == Some(42L), "num mismatch")
+  require(v.get_i64("neg") == Some(-7L), "neg mismatch")
+  require(v.get_f64("flt") == Some(3.5), "flt mismatch")
+  require(v.get_f64("exp") == Some(150.0), "exp mismatch")
+  require(
+    match v.get("ok") {
+      Some(b) => b.as_bool() == Some(true)
+      None => false
+    },
+    "ok bool mismatch",
+  )
+  require(
+    match v.get("no") {
+      Some(b) => b.as_bool() == Some(false)
+      None => false
+    },
+    "no bool mismatch",
+  )
+  require(
+    match v.get("nil") {
+      Some(JsonValue::Null) => true
+      _ => false
+    },
+    "null mismatch",
+  )
+  let arr = match v.get("arr") {
+    Some(a) => match a.as_array() {
+      Some(xs) => xs
+      None => panic("arr not array")
+    }
+    None => panic("missing arr")
+  }
+  require(arr.length() == 3, "arr length")
+  require(arr[1].as_str() == Some("two"), "arr[1] mismatch")
+  require(
+    match arr[2].get("nested") {
+      Some(b) => b.as_bool() == Some(true)
+      None => false
+    },
+    "nested bool mismatch",
+  )
+}
+
+test "mini_json_rfc8259_escapes_and_unicode" {
+  let src = "{\"q\":\"a\\\"b\\\\c\\/d\\n\\r\\t\\b\\f\",\"ascii\":\"\\u0041\\u007a\",\"bmp\":\"\\u4e2d\\u6587\",\"emoji\":\"\\uD83D\\uDE00\"}"
+  let v = match parse_json(src) {
+    Ok(j) => j
+    Err(e) => panic("escape parse failed: " + e)
+  }
+  require(v.get_str("q") == Some("a\"b\\c/d\n\r\t\u{0008}\u{000c}"), "standard escapes mismatch")
+  require(v.get_str("ascii") == Some("Az"), "\\uXXXX ascii mismatch")
+  require(v.get_str("bmp") == Some("中文"), "\\uXXXX BMP mismatch")
+  require(v.get_str("emoji") == Some("😀"), "surrogate pair mismatch")
+}
+
+test "mini_json_rejects_malformed_inputs" {
+  require(parse_json("") is Err(_), "empty must fail")
+  require(parse_json("{bad}") is Err(_), "unquoted key must fail")
+  require(parse_json("{\"a\":1} trailing") is Err(_), "trailing tokens must fail")
+  require(parse_json("01") is Err(_), "leading zero must fail")
+  require(parse_json("\"\\uD800\"") is Err(_), "lone high surrogate must fail")
+  require(parse_json("\"\\uDC00\"") is Err(_), "lone low surrogate must fail")
+  require(parse_json("[1,2,]") is Err(_), "trailing comma must fail")
+}

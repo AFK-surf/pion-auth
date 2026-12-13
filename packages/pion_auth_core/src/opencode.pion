@@ -1,5 +1,3 @@
-import "json"
-
 /// OpenCode Console / Go — RFC 8628 Device Authorization Grant and token refresh.
 
 pub struct OpenCodeConfig {
@@ -16,7 +14,7 @@ pub fn OpenCodeConfig::default() -> OpenCodeConfig {
   }
 }
 
-fn opencode_error_of(status : Int, body : json::Json) -> String {
+fn opencode_error_of(status : Int, body : JsonValue) -> String {
   match json_opt_non_empty(body, "error") {
     Some(e) => e
     None => match json_opt_non_empty(body, "_tag") {
@@ -26,7 +24,7 @@ fn opencode_error_of(status : Int, body : json::Json) -> String {
   }
 }
 
-fn opencode_token_of(body : json::Json) -> Option[TokenSet] {
+fn opencode_token_of(body : JsonValue) -> Option[TokenSet] {
   let access = match json_opt_non_empty(body, "access_token") {
     Some(s) => s
     None => return None
@@ -56,7 +54,7 @@ fn opencode_post_form(
   path : String,
   form : Array[(String, String)],
   http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
-) -> Result[(Int, json::Json), String] {
+) -> Result[(Int, JsonValue), String] {
   let base = strip_trailing_slash(cfg.origin)
   let headers = [
     ("content-type", "application/x-www-form-urlencoded"),
@@ -175,7 +173,7 @@ pub fn fetch_opencode_account(
     ("user-agent", cfg.user_agent),
   ]
   let email = match http("GET", base + "/api/user", headers, "") {
-    Ok((st, text)) if st >= 200 && st < 300 => match json::parse(text) {
+    Ok((st, text)) if st >= 200 && st < 300 => match parse_json(text) {
       Ok(j) => json_opt_non_empty(j, "email")
       Err(_) => None
     }
@@ -183,15 +181,17 @@ pub fn fetch_opencode_account(
   }
   let workspace = match org_id {
     Some(want_org) => match http("GET", base + "/api/orgs", headers, "") {
-      Ok((st, text)) if st >= 200 && st < 300 => match json::parse(text) {
+      Ok((st, text)) if st >= 200 && st < 300 => match parse_json(text) {
         Ok(j) => match j.as_array() {
           Some(orgs) => {
             let mut found : Option[String] = None
-            for o in orgs {
-              if json_opt_non_empty(o, "id") == Some(want_org) {
-                found = json_opt_non_empty(o, "name")
+            let mut i = 0
+            while i < orgs.length() {
+              if json_opt_non_empty(orgs[i], "id") == Some(want_org) {
+                found = json_opt_non_empty(orgs[i], "name")
                 break
               }
+              i = i + 1
             }
             found
           }

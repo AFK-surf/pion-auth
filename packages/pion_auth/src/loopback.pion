@@ -1,5 +1,6 @@
 import "http1"
 import "net"
+import "pion_auth_core"
 
 /// Local `127.0.0.1` loopback HTTP server for receiving OAuth browser redirect callbacks.
 
@@ -155,7 +156,7 @@ pub fn wait_callback(
               tcp_close(w, client_fd)
               continue
             }
-            match parse_oauth_callback(req.path, expected_state) {
+            match pion_auth_core::parse_oauth_callback(req.path, expected_state) {
               Ok(code) => {
                 write_loopback_response(
                   w,

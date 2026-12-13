@@ -1,8 +1,6 @@
-import "base64"
-
 fn make_test_jwt(payload_json : String) -> String {
-  let hdr = base64::url_encode_no_pad("{\"alg\":\"none\"}".to_bytes())
-  let pay = base64::url_encode_no_pad(payload_json.to_bytes())
+  let hdr = b64url_encode("{\"alg\":\"none\"}".to_bytes())
+  let pay = b64url_encode(payload_json.to_bytes())
   hdr + "." + pay + ".sig"
 }
 
@@ -143,7 +141,6 @@ test "kimi_device_poll_refresh_and_headers" {
   })
   require(tok_res is Ok(DevicePoll::Token(_)), "kimi Token")
 
-  // Refresh 401 with raw provider body must be scrubbed by safe_oauth_error_code
   let r_401 = refresh_kimi_token(cfg, "dev-id-123", "km_r", fn(_, _, _, _) {
     Ok((401, "{\"message\":\"internal secret token leak\"}"))
   })
@@ -250,7 +247,6 @@ test "codex_authorize_exchange_refresh_and_cli_import" {
   require(exchanged.account_id == Some("acct_codex_42"), "codex account_id from JWT")
   require(exchanged.refresh_token == "rt_1", "codex refresh_token")
 
-  // Refresh omitting refresh_token preserves previous refresh_token
   let refreshed = match refresh_codex_token(cfg, "rt_1", fn(_, _, _, _) {
     Ok((200, "{\"access_token\":\"" + jwt + "\",\"expires_in\":1800}"))
   }) {
@@ -283,7 +279,6 @@ test "codex_authorize_exchange_refresh_and_cli_import" {
   require(cli_auth.refresh_token == "tok_r", "cli refresh_token")
   require(cli_auth.account_id == Some("acct_cli_1"), "cli account_id")
 
-  // Fallback to JWT when account_id field omitted
   let cli_jwt_auth = match parse_codex_cli_auth(
     "{\"tokens\":{\"access_token\":\"" + jwt + "\",\"refresh_token\":\"tok_r2\"}}",
   ) {

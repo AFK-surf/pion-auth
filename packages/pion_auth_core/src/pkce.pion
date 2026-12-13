@@ -1,0 +1,187 @@
+/// RFC 7636 PKCE (S256), OAuth callback parsing, and JWT payload inspection.
+
+pub struct PkceChallenge {
+  pub verifier : String
+  pub challenge : String
+  pub state : String
+}
+
+/// Computes the RFC 7636 S256 code challenge (`BASE64URL-NOPAD(SHA256(ASCII(verifier)))`).
+pub fn pkce_s256(verifier : String) -> String {
+  b64url_encode(sha256(verifier.to_bytes()))
+}
+
+/// Builds a `PkceChallenge` from caller-supplied random bytes (typically 32-byte verifier and 16+ byte state).
+pub fn pkce_from_random_bytes(verifier_32 : Bytes, state_16 : Bytes) -> PkceChallenge {
+  let verifier = b64url_encode(verifier_32)
+  let challenge = pkce_s256(verifier)
+  let state = b64url_encode(state_16)
+  PkceChallenge::{ verifier: verifier, challenge: challenge, state: state }
+}
+
+fn hex_nibble(b : Int) -> Int {
+  if b >= 48 && b <= 57 {
+    b - 48
+  } else if b >= 65 && b <= 70 {
+    b - 55
+  } else if b >= 97 && b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+}
+
+fn decode_query_component(s : String) -> String {
+  let raw = s.to_bytes()
+  let sb = StringBuilder::with_capacity(raw.length())
+  let mut i = 0
+  while i < raw.length() {
+    let b = raw[i].to_int()
+    if b == 43 {
+      sb.write_byte((32).to_byte())
+      i = i + 1
+    } else if b == 37 && i + 2 < raw.length() {
+      let hi = hex_nibble(raw[i + 1].to_int())
+      let lo = hex_nibble(raw[i + 2].to_int())
+      if hi >= 0 && lo >= 0 {
+        sb.write_byte(((hi << 4) | lo).to_byte())
+        i = i + 3
+      } else {
+        sb.write_byte(raw[i])
+        i = i + 1
+      }
+    } else {
+      sb.write_byte(raw[i])
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn query_get(query : String, want : String) -> Option[String] {
+  let parts = query.split("&")
+  let mut i = 0
+  while i < parts.length() {
+    let seg = parts[i]
+    if seg != "" {
+      let eq = seg.index_of("=")
+      let key = if eq >= 0 {
+        decode_query_component(seg.slice(0, eq))
+      } else {
+        decode_query_component(seg)
+      }
+      if key == want {
+        let out = if eq >= 0 {
+          decode_query_component(seg.slice(eq + 1, seg.length()))
+        } else {
+          ""
+        }
+        return Some(out)
+      }
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn extract_callback_query(trimmed : String) -> Option[String] {
+  let no_frag = match trimmed.index_of("#") {
+    i if i >= 0 => trimmed.slice(0, i)
+    _ => trimmed
+  }
+  let qpos = no_frag.index_of("?")
+  if qpos >= 0 {
+    return Some(no_frag.slice(qpos + 1, no_frag.length()))
+  }
+  if no_frag.contains("=") {
+    return Some(no_frag)
+  }
+  None
+}
+
+/// Parses an OAuth callback from a full redirect URL, a query string, or a bare authorization code.
+/// Rejects `error=` responses and mismatched `state` values when query parameters are present.
+pub fn parse_oauth_callback(raw : String, expected_state : String) -> Result[String, String] {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    return Err("empty OAuth callback")
+  }
+  match extract_callback_query(trimmed) {
+    None => {
+      if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("/") {
+        return Err("missing authorization code")
+      }
+      Ok(trimmed)
+    }
+    Some(query) => {
+      match query_get(query, "error") {
+        Some(err_code) if err_code != "" => {
+          match query_get(query, "error_description") {
+            Some(desc) if desc != "" => return Err("OAuth error: " + err_code + " (" + desc + ")")
+            _ => return Err("OAuth error: " + err_code)
+          }
+        }
+        _ => ()
+      }
+      if expected_state != "" {
+        match query_get(query, "state") {
+          Some(got) if got == expected_state => ()
+          Some(_) => return Err("OAuth state mismatch")
+          None => return Err("missing OAuth state")
+        }
+      }
+      match query_get(query, "code") {
+        Some(code) if code != "" => Ok(code)
+        _ => Err("missing authorization code")
+      }
+    }
+  }
+}
+
+/// Decodes the Base64URL payload segment of a JWT into raw UTF-8 JSON bytes.
+/// Does not verify signatures; intended for extracting claims from provider-returned tokens.
+pub fn jwt_payload_bytes(jwt : String) -> Option[Bytes] {
+  let parts = jwt.split(".")
+  if parts.length() != 3 {
+    return None
+  }
+  let payload = parts[1]
+  if payload == "" {
+    return None
+  }
+  match b64url_decode(payload) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+fn jwt_payload_value(jwt : String) -> Option[JsonValue] {
+  let raw = match jwt_payload_bytes(jwt) {
+    Some(b) => b
+    None => return None
+  }
+  match parse_json_bytes(raw) {
+    Ok(v) => Some(v)
+    Err(_) => None
+  }
+}
+
+/// Extracts a top-level string claim from a JWT payload without signature verification.
+pub fn jwt_payload_get_str(jwt : String, key : String) -> Option[String] {
+  match jwt_payload_value(jwt) {
+    Some(v) => v.get_str(key)
+    None => None
+  }
+}
+
+/// Extracts `https://api.openai.com/auth.chatgpt_account_id` from a JWT payload.
+pub fn extract_chatgpt_account_id(jwt : String) -> Option[String] {
+  let payload = match jwt_payload_value(jwt) {
+    Some(p) => p
+    None => return None
+  }
+  match payload.get("https://api.openai.com/auth") {
+    Some(auth_obj) => json_opt_non_empty(auth_obj, "chatgpt_account_id")
+    None => None
+  }
+}

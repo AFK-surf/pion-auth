@@ -1,5 +1,3 @@
-import "json"
-
 /// Shared OAuth / Device-Code protocol data structures and pure utilities.
 
 pub struct DeviceGrant {
@@ -156,21 +154,21 @@ fn strip_trailing_slash(s : String) -> String {
   }
 }
 
-fn parse_json_or_null(text : String) -> json::Json {
-  match json::parse(text) {
+fn parse_json_or_null(text : String) -> JsonValue {
+  match parse_json(text) {
     Ok(v) => v
-    Err(_) => json::Json::null()
+    Err(_) => JsonValue::Null
   }
 }
 
-fn json_opt_non_empty(v : json::Json, key : String) -> Option[String] {
+fn json_opt_non_empty(v : JsonValue, key : String) -> Option[String] {
   match v.get_str(key) {
     Some(s) if s != "" => Some(s)
     _ => None
   }
 }
 
-fn json_seconds_or(v : json::Json, key : String, fallback : Int64) -> Int64 {
+fn json_seconds_or(v : JsonValue, key : String, fallback : Int64) -> Int64 {
   match v.get_i64(key) {
     Some(n) if n >= 0L => n
     _ => match v.get_f64(key) {

@@ -1,3 +1,5 @@
+import "pion_auth_core"
+
 test "http_request_loopback_post_and_chunked_get" (w : World) {
   let listener = tcp_listen(w, "127.0.0.1", 0)
   require(listener >= 0, "tcp_listen failed")
@@ -37,12 +39,12 @@ test "http_request_loopback_post_and_chunked_get" (w : World) {
     })
 
     // Drive a real OpenCode token refresh over real TCP via http_request
-    let cfg = OpenCodeConfig::{
+    let cfg = pion_auth_core::OpenCodeConfig::{
       origin: origin,
       client_id: "pion-auth-test",
       user_agent: "pion-auth-test",
     }
-    let tok = match refresh_opencode_token(cfg, "ref_0", fn(m, u, hs, b) {
+    let tok = match pion_auth_core::refresh_opencode_token(cfg, "ref_0", fn(m, u, hs, b) {
       http_request(w, m, u, hs, b, timeout_ms=5000L)
     }) {
       Ok(t) => t

@@ -1,5 +1,3 @@
-import "json"
-
 /// OpenAI Codex / ChatGPT — RFC 7636 PKCE OAuth flow, refresh, and CLI auth.json import.
 
 pub struct CodexConfig {
@@ -38,28 +36,17 @@ pub fn codex_authorize_url(cfg : CodexConfig, pkce : PkceChallenge) -> String {
   }
 }
 
-fn extract_chatgpt_account_id_from_jwt(jwt : String) -> Option[String] {
-  let payload = match jwt_payload_json(jwt) {
-    Some(p) => p
-    None => return None
-  }
-  match payload.get("https://api.openai.com/auth") {
-    Some(auth_obj) => json_opt_non_empty(auth_obj, "chatgpt_account_id")
-    None => None
-  }
-}
-
 fn codex_account_id_from_tokens(access_token : String, id_token : Option[String]) -> Option[String] {
-  match extract_chatgpt_account_id_from_jwt(access_token) {
+  match extract_chatgpt_account_id(access_token) {
     Some(id) => Some(id)
     None => match id_token {
-      Some(idt) => extract_chatgpt_account_id_from_jwt(idt)
+      Some(idt) => extract_chatgpt_account_id(idt)
       None => None
     }
   }
 }
 
-fn codex_error_of(status : Int, body : json::Json) -> String {
+fn codex_error_of(status : Int, body : JsonValue) -> String {
   match json_opt_non_empty(body, "error") {
     Some(e) => e
     None => match body.get("error") {
@@ -72,7 +59,7 @@ fn codex_error_of(status : Int, body : json::Json) -> String {
   }
 }
 
-fn codex_token_of(body : json::Json, fallback_refresh : String) -> Option[TokenSet] {
+fn codex_token_of(body : JsonValue, fallback_refresh : String) -> Option[TokenSet] {
   let access = match json_opt_non_empty(body, "access_token") {
     Some(s) => s
     None => return None
@@ -154,7 +141,7 @@ pub fn refresh_codex_token(
 
 /// Parses an existing Codex CLI `auth.json` (`tokens.access_token`, `tokens.refresh_token`, `tokens.account_id`).
 pub fn parse_codex_cli_auth(raw_json : String) -> Option[TokenSet] {
-  let root = match json::parse(raw_json) {
+  let root = match parse_json(raw_json) {
     Ok(v) => v
     Err(_) => return None
   }

@@ -1,12 +1,3 @@
-import "base64"
-import "json"
-
-fn require(cond : Bool, msg : String) -> Unit {
-  if !cond {
-    panic("FAIL: " + msg)
-  }
-}
-
 test "pkce_rfc7636_s256_vector" {
   // RFC 7636 Appendix B test vector
   let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -15,20 +6,23 @@ test "pkce_rfc7636_s256_vector" {
   require(got == expected, "RFC 7636 S256 mismatch: got " + got)
 }
 
-test "generate_pkce_uses_csprng" (w : World) {
-  let a = match generate_pkce(w) {
-    Ok(v) => v
-    Err(e) => panic("generate_pkce failed: " + e)
+test "pkce_from_random_bytes_deterministic" {
+  let vb = StringBuilder::with_capacity(32)
+  let mut i = 0
+  while i < 32 {
+    vb.write_byte((i + 1).to_byte())
+    i = i + 1
   }
-  let b = match generate_pkce(w) {
-    Ok(v) => v
-    Err(e) => panic("generate_pkce #2 failed: " + e)
+  let sb = StringBuilder::with_capacity(16)
+  let mut j = 0
+  while j < 16 {
+    sb.write_byte((200 + j).to_byte())
+    j = j + 1
   }
-  require(a.verifier.length() == 43, "32 bytes base64url no-pad must be 43 chars")
-  require(a.state.length() == 43, "32 bytes state must be 43 chars")
-  require(a.challenge == pkce_s256(a.verifier), "challenge must match pkce_s256(verifier)")
-  require(a.verifier != b.verifier, "two verifiers must differ")
-  require(a.state != b.state, "two states must differ")
+  let p = pkce_from_random_bytes(vb.to_bytes(), sb.to_bytes())
+  require(p.verifier.length() == 43, "32 bytes verifier must be 43 chars")
+  require(p.state.length() == 22, "16 bytes state must be 22 chars")
+  require(p.challenge == pkce_s256(p.verifier), "challenge must match pkce_s256")
 }
 
 test "form_encode_and_resolve_url" {
@@ -110,30 +104,22 @@ test "parse_oauth_callback_variants" {
     "http://localhost:1455/auth/callback?error=access_denied&error_description=user+cancelled&state=st_ok",
     "st_ok",
   )
-  require(err_resp is Err(_), "OAuth error callback must fail")
+  require(
+    err_resp == Err("OAuth error: access_denied (user cancelled)"),
+    "OAuth error callback must decode description",
+  )
 
   let empty_resp = parse_oauth_callback("   ", "st_ok")
   require(empty_resp is Err(_), "empty callback must fail")
 }
 
-test "jwt_payload_json_extracts_claims" {
-  let hdr = base64::url_encode_no_pad("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".to_bytes())
+test "jwt_payload_helpers_extract_claims" {
+  let hdr = b64url_encode("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".to_bytes())
   let payload_src = "{\"email\":\"lin@example.com\",\"exp\":1900000000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_99\"}}"
-  let pay = base64::url_encode_no_pad(payload_src.to_bytes())
+  let pay = b64url_encode(payload_src.to_bytes())
   let jwt = hdr + "." + pay + ".signature"
-  let parsed = match jwt_payload_json(jwt) {
-    Some(j) => j
-    None => panic("jwt_payload_json returned None")
-  }
-  require(parsed.get_str("email") == Some("lin@example.com"), "email claim mismatch")
-  require(parsed.get_i64("exp") == Some(1900000000L), "exp claim mismatch")
-  let auth_obj = match parsed.get("https://api.openai.com/auth") {
-    Some(v) => v
-    None => panic("missing auth claim object")
-  }
-  require(
-    auth_obj.get_str("chatgpt_account_id") == Some("acct_test_99"),
-    "chatgpt_account_id claim mismatch",
-  )
-  require(jwt_payload_json("not-a-jwt") is None, "invalid JWT must return None")
+  require(jwt_payload_get_str(jwt, "email") == Some("lin@example.com"), "email claim mismatch")
+  require(extract_chatgpt_account_id(jwt) == Some("acct_test_99"), "chatgpt_account_id mismatch")
+  require(jwt_payload_get_str("not-a-jwt", "email") is None, "invalid JWT must return None")
+  require(extract_chatgpt_account_id("not-a-jwt") is None, "invalid JWT account_id must return None")
 }
