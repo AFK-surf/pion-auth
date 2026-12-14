@@ -18,6 +18,6 @@ subdir = "packages/json"
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
+ref = "rev:964e9a02ab65ec42e597f7002240d37893d54d10"
+rev = "964e9a02ab65ec42e597f7002240d37893d54d10"
 subdir = "packages/url"
