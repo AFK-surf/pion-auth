@@ -3,5 +3,5 @@ members = ["packages/pion_auth_core", "packages/pion_auth"]
 
 [workspace.dependencies]
 json = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6fe1eb27576853867a4d6df69895f783c20ee766", subdir = "packages/json" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "964e9a02ab65ec42e597f7002240d37893d54d10", subdir = "packages/url" }
-http1 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6fe1eb27576853867a4d6df69895f783c20ee766", subdir = "packages/http1" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "71e9943c8b2c302c1984694d38f6b3c10de142bb", subdir = "packages/url" }
+http1 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "71e9943c8b2c302c1984694d38f6b3c10de142bb", subdir = "packages/http1" }
