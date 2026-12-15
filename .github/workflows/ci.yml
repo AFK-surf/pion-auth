@@ -39,7 +39,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-linux-x86_64-${{ steps.pin.outputs.rev }}
+          key: pion-toolchain-v2-linux-x86_64-${{ steps.pin.outputs.rev }}-${{ hashFiles('TOOLCHAIN.sha256') }}
 
       - name: Fetch prebuilt Pion toolchain
         id: pion
@@ -52,17 +52,39 @@ jobs:
           toolchain-dir: ~/.cache/pion-toolchain
           add-to-path: "true"
 
+      # setup-pion verifies the archive against TOOLCHAIN.sha256 and pion-package.json; --adopt
+      # records TOOLCHAIN_SHA + SHA256SUMS so ensure-pionc.sh accepts the directory instead of
+      # bootstrapping from source. On a cache hit it re-verifies them (a tampered cache fails).
+      # A cache hit must already carry both records (only a fresh fetch may write them).
+      # A fetch miss (fail-open) skips this and check.sh bootstraps from source as before.
+      - name: Adopt prebuilt Pion toolchain
+        id: adopt
+        if: steps.tc-cache.outputs.cache-hit == 'true' || steps.pion.outputs.toolchain-hit == 'true'
+        env:
+          TC_CACHE_HIT: ${{ steps.tc-cache.outputs.cache-hit }}
+        run: |
+          dir="$HOME/.cache/pion-toolchain"
+          if [ "$TC_CACHE_HIT" = "true" ]; then
+            for f in TOOLCHAIN_SHA SHA256SUMS; do
+              if [ ! -f "$dir/$f" ] || [ -L "$dir/$f" ]; then
+                echo "::error title=Pion toolchain cache::restored $dir has no regular $f; refusing to adopt a cache hit"
+                exit 1
+              fi
+            done
+          fi
+          env -u PIONC -u PION_TOOLCHAIN_DIR sh scripts/ensure-pionc.sh --adopt "$dir"
+
       - name: Export cached toolchain PATH
         run: |
           echo "PION_TOOLCHAIN_DIR=$HOME/.cache/pion-toolchain" >> "$GITHUB_ENV"
           echo "$HOME/.cache/pion-toolchain/bin" >> "$GITHUB_PATH"
 
       - name: Save Pion toolchain (main only)
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.tc-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.tc-cache.outputs.cache-hit != 'true' && steps.adopt.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-linux-x86_64-${{ steps.pin.outputs.rev }}
+          key: pion-toolchain-v2-linux-x86_64-${{ steps.pin.outputs.rev }}-${{ hashFiles('TOOLCHAIN.sha256') }}
 
       - name: Restore Pion git checkouts
         id: git-cache
@@ -133,7 +155,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-darwin-arm64-${{ steps.pin.outputs.rev }}
+          key: pion-toolchain-v2-darwin-arm64-${{ steps.pin.outputs.rev }}-${{ hashFiles('TOOLCHAIN.sha256') }}
 
       - name: Fetch prebuilt Pion toolchain
         id: pion
@@ -146,17 +168,39 @@ jobs:
           toolchain-dir: ~/.cache/pion-toolchain
           add-to-path: "true"
 
+      # setup-pion verifies the archive against TOOLCHAIN.sha256 and pion-package.json; --adopt
+      # records TOOLCHAIN_SHA + SHA256SUMS so ensure-pionc.sh accepts the directory instead of
+      # bootstrapping from source. On a cache hit it re-verifies them (a tampered cache fails).
+      # A cache hit must already carry both records (only a fresh fetch may write them).
+      # A fetch miss (fail-open) skips this and check.sh bootstraps from source as before.
+      - name: Adopt prebuilt Pion toolchain
+        id: adopt
+        if: steps.tc-cache.outputs.cache-hit == 'true' || steps.pion.outputs.toolchain-hit == 'true'
+        env:
+          TC_CACHE_HIT: ${{ steps.tc-cache.outputs.cache-hit }}
+        run: |
+          dir="$HOME/.cache/pion-toolchain"
+          if [ "$TC_CACHE_HIT" = "true" ]; then
+            for f in TOOLCHAIN_SHA SHA256SUMS; do
+              if [ ! -f "$dir/$f" ] || [ -L "$dir/$f" ]; then
+                echo "::error title=Pion toolchain cache::restored $dir has no regular $f; refusing to adopt a cache hit"
+                exit 1
+              fi
+            done
+          fi
+          env -u PIONC -u PION_TOOLCHAIN_DIR sh scripts/ensure-pionc.sh --adopt "$dir"
+
       - name: Export cached toolchain PATH
         run: |
           echo "PION_TOOLCHAIN_DIR=$HOME/.cache/pion-toolchain" >> "$GITHUB_ENV"
           echo "$HOME/.cache/pion-toolchain/bin" >> "$GITHUB_PATH"
 
       - name: Save Pion toolchain (main only)
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.tc-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.tc-cache.outputs.cache-hit != 'true' && steps.adopt.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-darwin-arm64-${{ steps.pin.outputs.rev }}
+          key: pion-toolchain-v2-darwin-arm64-${{ steps.pin.outputs.rev }}-${{ hashFiles('TOOLCHAIN.sha256') }}
 
       - name: Restore Pion git checkouts
         id: git-cache
