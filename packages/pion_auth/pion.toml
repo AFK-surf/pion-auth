@@ -5,9 +5,15 @@ version = "0.2.1"
 [dependencies]
 pion_auth_core = { path = "../pion_auth_core" }
 dial = { std = true }
-tls = { std = true }
+fs = { std = true }
 net = { std = true }
 rand = { std = true }
 json = { workspace = true }
 url = { workspace = true }
 http1 = { workspace = true }
+tls13 = { workspace = true }
+webpki_roots = { workspace = true }
+base64 = { workspace = true }
+
+[dev-dependencies]
+os = { std = true }

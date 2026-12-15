@@ -5,7 +5,7 @@ Pure-Pion OAuth 2.0, RFC 7636 PKCE, and RFC 8628 Device Authorization Grant libr
 `pion-auth` is split into two packages:
 
 - **`packages/pion_auth_core`** — zero-dependency pure protocol core (no `{ std = true }`, no external packages, no TLS or socket links) with injectable HTTP transport (`HttpFn`). Suitable for embedded runtimes and hosts that supply their own HTTP/TLS transport.
-- **`packages/pion_auth`** — full client wrapper re-exporting all `pion_auth_core` APIs plus OS CSPRNG PKCE (`generate_pkce`), `json::Json` JWT decoding (`jwt_payload_json`), an out-of-the-box HTTP/1.1 + native TLS client (`http_request`), and a local loopback OAuth callback listener (`listen_loopback` / `wait_callback`).
+- **`packages/pion_auth`** — full client wrapper re-exporting all `pion_auth_core` APIs plus OS CSPRNG PKCE (`generate_pkce`), `json::Json` JWT decoding (`jwt_payload_json`), an out-of-the-box HTTP/1.1 + pure Pion TLS 1.3 client (`http_request`, no OpenSSL, works in fully static musl binaries), and a local loopback OAuth callback listener (`listen_loopback` / `wait_callback`).
 
 ## Packages & Modules
 
@@ -23,7 +23,8 @@ Pure-Pion OAuth 2.0, RFC 7636 PKCE, and RFC 8628 Device Authorization Grant libr
 ### `packages/pion_auth` (full client + v0.1.0 compatible facade)
 
 - `reexport.pion` — `pub use` re-exports of `pion_auth_core`, plus `generate_pkce` and `jwt_payload_json`
-- `http.pion` — `http_request` over `std/dial`, `std/tls`, `std/net`, and `http1`
+- `http.pion` — `http_request` over `std/dial`, `std/net`, `http1`, and the TLS transport below
+- `tls13.pion` — pure Pion TLS 1.3 client transport (`tls13` + Mozilla `webpki_roots`): one overall deadline for every wait, OS CSPRNG key shares, `close_notify` on close. Server certificates are verified against the embedded Mozilla roots; set `SSL_CERT_FILE` to a PEM bundle to trust additional CAs (for example a corporate proxy CA) on top of them
 - `loopback.pion` — `LoopbackServer`, `listen_loopback`, `wait_callback` for `127.0.0.1` OAuth redirect callbacks
 
 ## Usage
