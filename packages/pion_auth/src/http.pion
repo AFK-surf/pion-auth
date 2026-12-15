@@ -1,10 +1,10 @@
 import "dial"
 import "http1"
 import "net"
-import "tls"
 import "url"
 
-/// Built-in HTTP/1.1 + HTTPS client over `std/dial`, `std/tls`, `std/net`, and `http1`.
+/// Built-in HTTP/1.1 + HTTPS client over `std/dial`, `std/net`, `http1` and pure Pion
+/// TLS 1.3 (`tls13` with the Mozilla `webpki_roots`, see `tls13.pion`).
 
 let MAX_HEAD_BYTES : Int = 131072
 let MAX_BODY_BYTES : Int = 16777216
@@ -16,7 +16,7 @@ struct PlainConn {
 
 enum HttpConn {
   Plain(PlainConn)
-  Secure(tls::TlsConn)
+  Secure(PlainConn, TlsSession)
 }
 
 fn clamp_timeout_ms(rem : Int64) -> Int {
@@ -68,7 +68,7 @@ fn has_header(headers : Array[(String, String)], name : String) -> Bool {
   false
 }
 
-fn open_plain(w : World, fd : Int) -> Result[HttpConn, String] {
+fn open_plain(w : World, fd : Int) -> Result[PlainConn, String] {
   let p = match net::poller_new(w) {
     Ok(v) => v
     Err(e) => {
@@ -81,17 +81,62 @@ fn open_plain(w : World, fd : Int) -> Result[HttpConn, String] {
     tcp_close(w, fd)
     return Err("failed to configure non-blocking socket")
   }
-  Ok(HttpConn::Plain(PlainConn::{ fd: fd, poller: p }))
+  Ok(PlainConn::{ fd: fd, poller: p })
+}
+
+fn close_plain(w : World, p : PlainConn) -> Unit {
+  net::poller_close(w, p.poller)
+  tcp_close(w, p.fd)
 }
 
 fn close_conn(w : World, conn : HttpConn) -> Unit {
   match conn {
-    Plain(p) => {
-      net::poller_close(w, p.poller)
-      tcp_close(w, p.fd)
+    Plain(p) => close_plain(w, p)
+    Secure(p, t) => {
+      tls_close(w, p, t)
+      close_plain(w, p)
     }
-    Secure(t) => tls::tls_close(w, t)
   }
+}
+
+fn plain_write_all(w : World, p : PlainConn, data : Bytes, deadline : Int64) -> Result[Unit, String] {
+  let mut offset = 0
+  while offset < data.length() {
+    let wait_ms = remaining_ms(w, deadline)?
+    match net::tcp_write_bytes_nb_result(w, p.fd, data, offset) {
+      Bytes(n) => offset = offset + n
+      WouldBlock => {
+        let _ = net::poller_mod(w, p.poller, p.fd, net::EV_WRITE)
+        let n = net::poller_wait(w, p.poller, wait_ms)
+        let _ = net::poller_mod(w, p.poller, p.fd, net::EV_READ)
+        if n <= 0 {
+          return Err("HTTP write timed out")
+        }
+      }
+      _ => return Err("socket write failed")
+    }
+  }
+  Ok(())
+}
+
+/// Next bytes from the socket, empty at end of stream.
+fn plain_read_some(w : World, p : PlainConn, deadline : Int64) -> Result[Bytes, String] {
+  let _ = remaining_ms(w, deadline)?
+  let out = StringBuilder::new()
+  while true {
+    match net::tcp_read_nb_result(w, p.fd, out, 65536) {
+      Bytes(_) => return Ok(out.take_bytes())
+      Eof => return Ok(Bytes::new(0))
+      Error => return Err("socket read failed")
+      WouldBlock => {
+        let rem = remaining_ms(w, deadline)?
+        if net::poller_wait(w, p.poller, rem) <= 0 {
+          return Err("HTTP read timed out")
+        }
+      }
+    }
+  }
+  Ok(Bytes::new(0))
 }
 
 fn conn_write_all(w : World, conn : HttpConn, data : Bytes, deadline : Int64) -> Result[Unit, String] {
@@ -99,64 +144,15 @@ fn conn_write_all(w : World, conn : HttpConn, data : Bytes, deadline : Int64) ->
     return Ok(())
   }
   match conn {
-    Secure(t) => {
-      let _ = remaining_ms(w, deadline)?
-      match tls::tls_write_bytes(w, t, data) {
-        Ok(_) => Ok(())
-        Err(e) => Err(e)
-      }
-    }
-    Plain(p) => {
-      let mut offset = 0
-      while offset < data.length() {
-        let wait_ms = remaining_ms(w, deadline)?
-        match net::tcp_write_bytes_nb_result(w, p.fd, data, offset) {
-          Bytes(n) => offset = offset + n
-          WouldBlock => {
-            let _ = net::poller_mod(w, p.poller, p.fd, net::EV_WRITE)
-            let n = net::poller_wait(w, p.poller, wait_ms)
-            let _ = net::poller_mod(w, p.poller, p.fd, net::EV_READ)
-            if n <= 0 {
-              return Err("HTTP write timed out")
-            }
-          }
-          _ => return Err("socket write failed")
-        }
-      }
-      Ok(())
-    }
+    Plain(p) => plain_write_all(w, p, data, deadline)
+    Secure(p, t) => tls_write(w, p, t, data, deadline)
   }
 }
 
 fn conn_read_some(w : World, conn : HttpConn, deadline : Int64) -> Result[Bytes, String] {
-  let wait_ms = remaining_ms(w, deadline)?
   match conn {
-    Secure(t) => {
-      match tls::tls_read_bytes_result(w, t, 65536, wait_ms) {
-        Data(b) => Ok(b)
-        Eof => Ok(Bytes::new(0))
-        Woken => Ok(Bytes::new(0))
-        Timeout => Err("HTTP read timed out")
-        Error(e) => Err(e)
-      }
-    }
-    Plain(p) => {
-      let out = StringBuilder::new()
-      while true {
-        match net::tcp_read_nb_result(w, p.fd, out, 65536) {
-          Bytes(_) => return Ok(out.take_bytes())
-          Eof => return Ok(Bytes::new(0))
-          Error => return Err("socket read failed")
-          WouldBlock => {
-            let rem = remaining_ms(w, deadline)?
-            if net::poller_wait(w, p.poller, rem) <= 0 {
-              return Err("HTTP read timed out")
-            }
-          }
-        }
-      }
-      Ok(Bytes::new(0))
-    }
+    Plain(p) => plain_read_some(w, p, deadline)
+    Secure(p, t) => tls_read(w, p, t, deadline)
   }
 }
 
@@ -250,7 +246,7 @@ fn read_response_body(
   Ok(out.to_string())
 }
 
-/// Sends an HTTP/1.1 request over plain TCP (`http://`) or native TLS (`https://`).
+/// Sends an HTTP/1.1 request over plain TCP (`http://`) or pure Pion TLS 1.3 (`https://`).
 /// Matches the `HttpFn` signature when partially applied with `w`.
 pub fn http_request(
   w : World,
@@ -281,24 +277,17 @@ pub fn http_request(
     Ok(f) => f
     Err(e) => return Err(e.to_string())
   }
+  let plain = open_plain(w, fd)?
   let conn = if scheme == "https" {
-    let tls_ms = remaining_ms(w, deadline)?
-    let cfg = tls::TlsConfig::{
-      ..tls::tls_config_default(),
-      verify_cert: true,
-      connect_timeout_ms: tls_ms,
-      write_timeout_ms: tls_ms,
-      alpn: ["http/1.1"],
-    }
-    match tls::tls_wrap_fd_with(w, fd, dial_host, port, cfg) {
-      Ok(t) => HttpConn::Secure(t)
+    match tls_connect(w, plain, dial_host, ["http/1.1"], deadline) {
+      Ok(t) => HttpConn::Secure(plain, t)
       Err(e) => {
-        tcp_close(w, fd)
+        close_plain(w, plain)
         return Err(e)
       }
     }
   } else {
-    open_plain(w, fd)?
+    HttpConn::Plain(plain)
   }
   let req_path = u.path() + match u.query() {
     Some(q) => "?" + q

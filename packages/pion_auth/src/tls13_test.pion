@@ -1,0 +1,335 @@
+import "base64"
+import "fs"
+import "net"
+import "os"
+import "rand"
+import "tls13"
+
+// Test PKI (Ed25519, valid 2025-01-01..2125-01-01): a CA and a leaf for localhost,
+// 127.0.0.1 and ::1 issued by it. Test-only keys, never trusted anywhere else.
+let TEST_CA_PEM : String = "-----BEGIN CERTIFICATE-----\nMIIBXzCCARGgAwIBAgIURvdq1t5YhAjTviJ9u6K+xNMOM6gwBQYDK2VwMBwxGjAY\nBgNVBAMMEXBpb24tYXV0aCB0ZXN0IENBMCAXDTI1MDEwMTAwMDAwMFoYDzIxMjUw\nMTAxMDAwMDAwWjAcMRowGAYDVQQDDBFwaW9uLWF1dGggdGVzdCBDQTAqMAUGAytl\ncAMhAEeWLIKrxwQ9/T68MtlBHOlalNHtHQSgxzHE4iEOy9Jno2MwYTAdBgNVHQ4E\nFgQUp0fQgeQrZTd7B4019qji4lGxbpMwHwYDVR0jBBgwFoAUp0fQgeQrZTd7B401\n9qji4lGxbpMwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwBQYDK2Vw\nA0EAfWIoRzx/RZqNN4fd8TYaFnFCTUlOGsZIgTBYntFkOIrlRicVnUpuuYcBKV07\nOb2h95RoggPvjN+0pndOHmuZBQ==\n-----END CERTIFICATE-----\n"
+
+let TEST_CA_B64 : String = "MIIBXzCCARGgAwIBAgIURvdq1t5YhAjTviJ9u6K+xNMOM6gwBQYDK2VwMBwxGjAYBgNVBAMMEXBpb24tYXV0aCB0ZXN0IENBMCAXDTI1MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAwWjAcMRowGAYDVQQDDBFwaW9uLWF1dGggdGVzdCBDQTAqMAUGAytlcAMhAEeWLIKrxwQ9/T68MtlBHOlalNHtHQSgxzHE4iEOy9Jno2MwYTAdBgNVHQ4EFgQUp0fQgeQrZTd7B4019qji4lGxbpMwHwYDVR0jBBgwFoAUp0fQgeQrZTd7B4019qji4lGxbpMwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwBQYDK2VwA0EAfWIoRzx/RZqNN4fd8TYaFnFCTUlOGsZIgTBYntFkOIrlRicVnUpuuYcBKV07Ob2h95RoggPvjN+0pndOHmuZBQ=="
+
+let TEST_LEAF_B64 : String = "MIIBhjCCATigAwIBAgIBAjAFBgMrZXAwHDEaMBgGA1UEAwwRcGlvbi1hdXRoIHRlc3QgQ0EwIBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAqMAUGAytlcAMhAEzxuTPcdr+Vp38fNaQTUo8jFwCcKetcU66px8LmFPbbo4GkMIGhMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCwGA1UdEQQlMCOCCWxvY2FsaG9zdIcEfwAAAYcQAAAAAAAAAAAAAAAAAAAAATAdBgNVHQ4EFgQUCPGQzJmkyuSrhzBphMLxFN57jRMwHwYDVR0jBBgwFoAUp0fQgeQrZTd7B4019qji4lGxbpMwBQYDK2VwA0EAhtQzDZ+Uc4SWwcc7VXFtWPjVIFg1jfV3qOoe0ai4Dx6jPCr3q53UXhGLhySxDfPswVEx04LDdTstM3vdOqp+Aw=="
+
+let TEST_LEAF_SEED_B64 : String = "Aszwi3m3Bfvyu1ERSReMdIOXfT66It4x1PDwiRmFc08="
+
+fn b64(s : String) -> Bytes {
+  match base64::decode(s) {
+    Ok(v) => v
+    Err(e) => panic("bad test base64: " + base64::error_message(e))
+  }
+}
+
+fn same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn leaf_pem() -> String {
+  "-----BEGIN CERTIFICATE-----\n" + TEST_LEAF_B64 + "\n-----END CERTIFICATE-----\n"
+}
+
+fn pem_err(text : String) -> String {
+  match pem_certificates(text.to_bytes()) {
+    Ok(_) => panic("expected a PEM error for: " + text)
+    Err(e) => e
+  }
+}
+
+test "pem_certificates_single_block" {
+  let ders = match pem_certificates(TEST_CA_PEM.to_bytes()) {
+    Ok(v) => v
+    Err(e) => panic("single PEM: " + e)
+  }
+  require(ders.length() == 1, "one certificate")
+  require(same_bytes(ders[0], b64(TEST_CA_B64)), "DER matches the base64 body")
+}
+
+test "pem_certificates_bundle_skips_comments_blanks_and_other_blocks" {
+  let mut ca_crlf = ""
+  for line in TEST_CA_PEM.split("\n") {
+    if line != "" {
+      ca_crlf = ca_crlf + line + "\r\n"
+    }
+  }
+  let bundle = "# Test bundle\n\n" + "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIALM8It5twX78rtREUkXjHSDl30+uiLeMdTw8IkZhXNP\n-----END PRIVATE KEY-----\n" +
+  "pion-auth test CA\n" +
+  ca_crlf +
+  "\n   \n" +
+  "  -----BEGIN CERTIFICATE-----  \n  " +
+  TEST_LEAF_B64.slice(0, 64) +
+  "\n\t" +
+  TEST_LEAF_B64.slice(64, TEST_LEAF_B64.length()) +
+  "\n-----END CERTIFICATE-----"
+  let ders = match pem_certificates(bundle.to_bytes()) {
+    Ok(v) => v
+    Err(e) => panic("bundle: " + e)
+  }
+  require(ders.length() == 2, "two certificates, got " + ders.length().to_string())
+  require(same_bytes(ders[0], b64(TEST_CA_B64)), "first DER is the CA")
+  require(same_bytes(ders[1], b64(TEST_LEAF_B64)), "second DER is the leaf")
+}
+
+test "pem_certificates_rejects_malformed_input" {
+  require(pem_err("").contains("no -----BEGIN CERTIFICATE----- block"), "empty input")
+  require(pem_err("just a comment\n").contains("no -----BEGIN CERTIFICATE----- block"), "no block")
+  require(pem_err("-----BEGIN CERTIFICATE-----\n" + TEST_CA_B64 + "\n").contains("unterminated"), "unterminated block")
+  require(pem_err("-----BEGIN CERTIFICATE-----\nMIIB*notbase64\n-----END CERTIFICATE-----\n").contains("invalid base64"), "bad base64")
+  require(pem_err("-----BEGIN CERTIFICATE-----\nMIIBA\n-----END CERTIFICATE-----\n").contains("certificate 1: invalid base64"), "bad length")
+  require(pem_err("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n").contains("is empty"), "empty body")
+  require(pem_err("-----BEGIN CERTIFICATE-----\nMIIB\n-----BEGIN CERTIFICATE-----\n").contains("opened before"), "nested block")
+  require(pem_err("-----BEGIN CERTIFICATE-----\nMIIB\n-----END PRIVATE KEY-----\n").contains("unexpected PEM marker"), "mismatched end marker")
+}
+
+test "webpki_store_is_cached_per_thread" {
+  let a = webpki_store()
+  let b = webpki_store()
+  require(physical_equal(a, b), "second call reuses the cached store")
+  require(a.length() > 100, "Mozilla roots loaded: " + a.length().to_string())
+}
+
+test "tls_server_name_strips_ipv6_brackets" {
+  require(tls_server_name("[::1]") == "::1", "bracketed IPv6")
+  require(tls_server_name("::1") == "::1", "bare IPv6")
+  require(tls_server_name("api.example.com") == "api.example.com", "DNS name")
+  require(tls_server_name("[") == "[", "lone bracket")
+}
+
+test "client_entropy_sizes_and_p256_range" (w : World) {
+  let mut i = 0
+  while i < 64 {
+    let e = match client_entropy(w) {
+      Ok(v) => v
+      Err(err) => panic(err)
+    }
+    require(e.random.length() == 32 && e.session_id.length() == 32, "random and session id")
+    require(e.x25519_secret.length() == 32 && e.p256_secret.length() == 32, "key sizes")
+    require(e.mlkem_seed.length() == 64, "ML-KEM seed")
+    let top = e.p256_secret[0].to_int()
+    require(top >= 1 && top <= 128, "P-256 scalar top byte in 1..=128: " + top.to_string())
+    i = i + 1
+  }
+}
+
+fn write_temp(w : World, dir : String, name : String, text : String) -> String {
+  let path = dir + "/" + name
+  match fs::write_file(w, path, text.to_bytes()) {
+    Ok(_) => path
+    Err(e) => panic("write " + path + ": " + e.to_string())
+  }
+}
+
+test "load_cert_file_store_adds_ca_and_reports_errors" (w : World) {
+  let dir = match fs::create_temp_dir(w, "", "pion-auth-tls-*") {
+    Ok(d) => d
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let base = webpki_store().length()
+  let store = match load_cert_file_store(w, write_temp(w, dir, "ca.pem", TEST_CA_PEM)) {
+    Ok(s) => s
+    Err(e) => panic("CA bundle: " + e)
+  }
+  require(store.length() == base + 1, "Mozilla roots plus the test CA")
+  let anchors = store.anchors()
+  require(same_bytes(anchors[anchors.length() - 1], b64(TEST_CA_B64)), "test CA is the last anchor")
+  require(webpki_store().length() == base, "the shared Mozilla store is left untouched")
+
+  match load_cert_file_store(w, write_temp(w, dir, "leaf.pem", TEST_CA_PEM + leaf_pem())) {
+    Ok(_) => panic("a non-CA certificate must be rejected")
+    Err(e) => require(e.contains("certificate 2") && e.contains("not a CA"), "non-CA error: " + e)
+  }
+  match load_cert_file_store(w, write_temp(w, dir, "junk.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")) {
+    Ok(_) => panic("garbage DER must be rejected")
+    Err(e) => require(e.contains("certificate 1: anchor"), "parse error: " + e)
+  }
+  match load_cert_file_store(w, write_temp(w, dir, "empty.pem", "nothing here\n")) {
+    Ok(_) => panic("a file without certificates must be rejected")
+    Err(e) => require(e.contains("no -----BEGIN CERTIFICATE----- block"), "empty file error: " + e)
+  }
+  let missing = dir + "/missing.pem"
+  match load_cert_file_store(w, missing) {
+    Ok(_) => panic("a missing file must be rejected")
+    Err(e) => require(e.starts_with("SSL_CERT_FILE " + missing + ": "), "missing file error: " + e)
+  }
+  let _ = fs::remove_all(w, dir)
+}
+
+/// Serve one connection with `tls13::TlsServer`: answer the first HTTP request with
+/// `body`, or just run the handshake until it fails. Returns the handshake outcome.
+fn serve_tls_once(w : World, listener : Int, body : String) -> Result[Unit, String] {
+  let fd = tcp_accept(w, listener)
+  if fd < 0 {
+    return Err("accept failed")
+  }
+  let p = open_plain(w, fd)?
+  let deadline = clock_now_ms(w) + 10000L
+  let rnd = match rand::random_bytes(w, 32 + 32 + 32 + 48 + 32) {
+    Ok(v) => v
+    Err(e) => return Err(e.to_string())
+  }
+  let p256 = rnd.slice(64, 96)
+  p256[0] = (p256[0].to_int() % 128 + 1).to_byte()
+  let p384 = rnd.slice(96, 144)
+  p384[0] = (p384[0].to_int() % 128 + 1).to_byte()
+  let cred = tls13::ServerCredential::{
+    chain: [b64(TEST_LEAF_B64)],
+    key: tls13::ServerKey::Ed25519(b64(TEST_LEAF_SEED_B64)),
+    names: [],
+  }
+  let cfg = tls13::ServerConfig::{
+    ..tls13::ServerConfig::new([cred]),
+    alpn: ["http/1.1"],
+    now_unix: clock_now_ms(w) / 1000L,
+  }
+  let ent = tls13::ServerEntropy::{
+    random: rnd.slice(0, 32),
+    x25519_secret: rnd.slice(32, 64),
+    p256_secret: p256,
+    p384_secret: p384,
+    mlkem_m: rnd.slice(144, 176),
+    signature_rnd: Bytes::new(0),
+  }
+  let server = match tls13::TlsServer::new(cfg, ent) {
+    Ok(s) => s
+    Err(e) => {
+      close_plain(w, p)
+      return Err(tls13::tls_error_message(e))
+    }
+  }
+  let request = StringBuilder::new()
+  let mut result : Result[Unit, String] = Err("connection closed before the request")
+  let mut done = false
+  while !done {
+    let data = match plain_read_some(w, p, deadline) {
+      Ok(d) => d
+      Err(e) => {
+        result = Err(e)
+        break
+      }
+    }
+    if data.length() == 0 {
+      break
+    }
+    let outs = match server.feed(data) {
+      Ok(o) => o
+      Err(f) => {
+        let _ = plain_write_all(w, p, f.alert, deadline)
+        result = Err(tls13::tls_error_message(f.error))
+        break
+      }
+    }
+    for o in outs {
+      match o {
+        tls13::Output::Send(b) => {
+          let _ = plain_write_all(w, p, b, deadline)
+        }
+        tls13::Output::AppData(b) => request.write_bytes(b)
+        tls13::Output::PeerClosed => done = true
+        _ => ()
+      }
+    }
+    if request.to_string().contains("\r\n\r\n") {
+      let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+      match server.write(resp.to_bytes()) {
+        Ok(rec) => {
+          let _ = plain_write_all(w, p, rec, deadline)
+          let _ = plain_write_all(w, p, server.close(), deadline)
+          result = Ok(())
+        }
+        Err(f) => result = Err(tls13::tls_error_message(f.error))
+      }
+      done = true
+    }
+  }
+  close_plain(w, p)
+  result
+}
+
+test "https_request_over_tls13_with_ssl_cert_file" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  require(listener >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, listener)
+  let url = "https://127.0.0.1:" + port.to_string() + "/hello"
+  let dir = match fs::create_temp_dir(w, "", "pion-auth-tls-*") {
+    Ok(d) => d
+    Err(e) => panic("temp dir: " + e.to_string())
+  }
+  let ca_path = write_temp(w, dir, "ca.pem", TEST_CA_PEM)
+  let saved = env_get(w, "SSL_CERT_FILE")
+  let server_results : Channel[Result[Unit, String]] = Channel::new(4)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let mut i = 0
+      while i < 3 {
+        server_results.send(serve_tls_once(w, listener, "hello over tls13"))
+        i = i + 1
+      }
+    })
+
+    // 1. Mozilla roots only: the private test CA is unknown, so the handshake fails.
+    let _ = os::env_unset(w, "SSL_CERT_FILE")
+    match http_request(w, "GET", url, [], "", timeout_ms=5000L) {
+      Ok(_) => panic("a certificate from an unknown CA must be rejected")
+      Err(e) => require(e.starts_with("TLS handshake failed"), "untrusted CA error: " + e)
+    }
+
+    // 2. SSL_CERT_FILE adds the test CA on top of the Mozilla roots.
+    let _ = os::env_set(w, "SSL_CERT_FILE", ca_path)
+    let store1 = match active_root_store(w) {
+      Ok(st) => st
+      Err(e) => panic("SSL_CERT_FILE store: " + e)
+    }
+    require(store1.length() == webpki_store().length() + 1, "SSL_CERT_FILE store has the extra CA")
+    let store2 = match active_root_store(w) {
+      Ok(st) => st
+      Err(e) => panic("SSL_CERT_FILE store: " + e)
+    }
+    require(physical_equal(store1, store2), "SSL_CERT_FILE store is cached per path")
+    let (status, text) = match http_request(w, "GET", url, [], "", timeout_ms=5000L) {
+      Ok(r) => r
+      Err(e) => panic("HTTPS GET failed: " + e)
+    }
+    require(status == 200, "HTTPS status")
+    require(text == "hello over tls13", "HTTPS body: " + text)
+
+    // 3. A missing SSL_CERT_FILE fails clearly (after the TCP connect, which the
+    //    server sees as a connection closed before any request).
+    let _ = os::env_set(w, "SSL_CERT_FILE", dir + "/missing.pem")
+    match http_request(w, "GET", url, [], "", timeout_ms=5000L) {
+      Ok(_) => panic("a missing SSL_CERT_FILE must fail the request")
+      Err(e) => require(e.contains("missing.pem"), "missing SSL_CERT_FILE error: " + e)
+    }
+  })
+  match saved {
+    Some(v) => {
+      let _ = os::env_set(w, "SSL_CERT_FILE", v)
+    }
+    None => {
+      let _ = os::env_unset(w, "SSL_CERT_FILE")
+    }
+  }
+  match server_results.recv() {
+    Some(Err(e)) => require(e.contains("alert") || e.contains("certificate") || e.contains("closed"), "server saw the rejected handshake: " + e)
+    Some(Ok(_)) => panic("the untrusted handshake must not complete")
+    None => panic("missing server result 1")
+  }
+  match server_results.recv() {
+    Some(Ok(_)) => ()
+    Some(Err(e)) => panic("trusted handshake failed on the server: " + e)
+    None => panic("missing server result 2")
+  }
+  tcp_close(w, listener)
+  let _ = fs::remove_all(w, dir)
+}
