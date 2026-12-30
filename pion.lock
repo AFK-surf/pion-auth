@@ -4,15 +4,15 @@ version = 1
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/base64"
 
 [[package]]
 name = "http1"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/http1"
 
 [[package]]
@@ -25,15 +25,15 @@ subdir = "packages/json"
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/tls13"
 
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/url"
 
 [[package]]
